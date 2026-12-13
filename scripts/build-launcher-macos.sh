@@ -31,11 +31,12 @@ elif [ -d "$ROOT/build/bin/6606Codex.app" ]; then
   cp -R "$ROOT/build/bin/6606Codex.app" "$DIST_DIR/CodexLauncher.app"
 fi
 
-# 调整 macOS App Info.plist 展示名，避免菜单栏显示主站名称
+# 调整 macOS App Info.plist 展示名并重新 ad-hoc 签名，避免菜单栏显示主站名称
 PLIST="$DIST_DIR/CodexLauncher.app/Contents/Info.plist"
 if [ -f "$PLIST" ]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleName Codex启动器" "$PLIST" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Codex启动器" "$PLIST" 2>/dev/null || true
+  codesign --force --deep --sign - "$DIST_DIR/CodexLauncher.app" 2>/dev/null || true
 fi
 
 cp "$ROOT/launcher/site.json" "$DIST_DIR/site.json"
@@ -45,4 +46,4 @@ ZIP_PATH="$ROOT/build/CodexLauncher-macos-${ARCH}.zip"
 rm -f "$ZIP_PATH"
 (cd "$DIST_DIR" && zip -qry "$ZIP_PATH" .)
 
-echo "Codex 启动器（macOS $ARCH）打包完成: $ZIP_PATH"
+echo "Codex 启动器（macOS ${ARCH}）打包完成: ${ZIP_PATH}"

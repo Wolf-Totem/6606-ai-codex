@@ -62,8 +62,8 @@ jobs:
           X64_VER="$(get_dmg_version pkg-out/Codex-amd64.dmg)"
           ARM_FILE="Codex-${ARM_VER}-macos-arm64.dmg"
           X64_FILE="Codex-${X64_VER}-macos-amd64.dmg"
-          cp pkg-out/Codex-arm64.dmg "pkg-out/${ARM_FILE}"
-          cp pkg-out/Codex-amd64.dmg "pkg-out/${X64_FILE}"
+          mv pkg-out/Codex-arm64.dmg "pkg-out/${ARM_FILE}"
+          mv pkg-out/Codex-amd64.dmg "pkg-out/${X64_FILE}"
 
           # 3. 如提供了 Windows 官方原版 .msix 地址，一并拉取并入库
           WIN_FILE=""
@@ -175,7 +175,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if ! gh release view codex-packages >/dev/null 2>&1; then
-            gh release create codex-packages --title "Codex 官方原版安装包自动镜像" --notes "由定时任务自动从 OpenAI 官方拉取并同步的版本库（含 codex-manifest.json）。" --prerelease=false
+            gh release create codex-packages --title "Codex 官方原版安装包自动镜像" --notes "由定时任务自动从 OpenAI 官方拉取并同步的版本库（含 codex-manifest.json）。" --latest=false --prerelease=false
           fi
           gh release upload codex-packages pkg-out/codex-manifest.json --clobber
           for f in pkg-out/Codex-*.dmg pkg-out/Codex-*.msix; do
