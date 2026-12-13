@@ -12,7 +12,7 @@ import (
 )
 
 func main() {
-	stateDirFlag := flag.String("state-dir", "", "可选：指定版本独立的状态目录（代理商版隔离使用）")
+	stateDirFlag := flag.String("state-dir", "", "可选：指定版本独立的状态目录（Codex 启动器隔离使用）")
 	flag.Parse()
 
 	if strings.TrimSpace(*stateDirFlag) != "" {

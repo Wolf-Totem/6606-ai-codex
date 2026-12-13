@@ -1,7 +1,9 @@
 # Build artifacts
 build/bin/
 build/agent-*/
+build/codex-launcher-*/
 build/*.zip
+build/*.exe
 dist/
 *.exe
 *.dmg

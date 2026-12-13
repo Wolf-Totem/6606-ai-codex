@@ -14,7 +14,7 @@ import (
 // 必须严格只将 Bearer 密钥输出到 stdout，错误信息输出到 stderr。
 func main() {
 	roleFlag := flag.String("role", "chat", "密钥角色: chat / image / video")
-	stateDirFlag := flag.String("state-dir", "", "可选：指定版本独立的状态目录（代理商版隔离使用）")
+	stateDirFlag := flag.String("state-dir", "", "可选：指定版本独立的状态目录（Codex 启动器隔离使用）")
 	flag.Parse()
 
 	if strings.TrimSpace(*stateDirFlag) != "" {

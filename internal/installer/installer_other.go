@@ -27,3 +27,6 @@ func OpenStoreInstall(ctx context.Context) error   { return nil }
 func StopRunningCodex(ctx context.Context) error   { return nil }
 func LaunchOfficialCodex(ctx context.Context) error          { return nil }
 func LaunchInstallerFile(ctx context.Context, _ string) error { return nil }
+func InstallOrUpdateViaWinget(_ context.Context) (string, error) {
+	return "", errors.New("当前系统不支持 winget")
+}

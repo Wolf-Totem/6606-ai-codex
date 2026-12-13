@@ -54,7 +54,9 @@ func activeMarker() string {
 }
 
 func isManagedPolicyText(txt string) bool {
-	return strings.Contains(txt, PolicyMarker) || strings.Contains(txt, "# CodexAgent-Managed-Policy")
+	return strings.Contains(txt, PolicyMarker) ||
+		strings.Contains(txt, "# CodexLauncher-Managed-Policy") ||
+		strings.Contains(txt, "# CodexAgent-Managed-Policy")
 }
 
 func BuildRequirementsTOML(cfg *config.AppConfig) string {

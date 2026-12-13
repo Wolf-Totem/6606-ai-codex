@@ -128,9 +128,26 @@ func OpenStoreInstall(ctx context.Context) error {
 }
 
 func StopRunningCodex(ctx context.Context) error {
-	_ = exec.CommandContext(ctx, "/usr/bin/pkill", "-ix", "Codex").Run()
-	_ = exec.CommandContext(ctx, "/usr/bin/pkill", "-ix", "codex").Run()
+	// 先发正常退出信号，防止触发重启机制
+	_ = exec.CommandContext(ctx, "/usr/bin/osascript", "-e", `tell application "Codex" to quit`).Run()
+	_ = exec.CommandContext(ctx, "/bin/sh", "-c", `
+for i in 1 2 3 4 5 6 7 8; do
+  if ! pgrep -ix "Codex" >/dev/null 2>&1 && ! pgrep -x "codex" >/dev/null 2>&1; then
+    exit 0
+  fi
+  sleep 0.25
+done
+pkill -TERM -ix "Codex" 2>/dev/null || true
+pkill -TERM -x "codex" 2>/dev/null || true
+sleep 0.5
+pkill -KILL -ix "Codex" 2>/dev/null || true
+pkill -KILL -x "codex" 2>/dev/null || true
+`).Run()
 	return nil
+}
+
+func InstallOrUpdateViaWinget(_ context.Context) (string, error) {
+	return "", errors.New("macOS 请直接点击「下载官方最新 .dmg 安装包」一键下载安装")
 }
 
 func LaunchOfficialCodex(ctx context.Context) error {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
   BookOpen,
@@ -16,8 +16,11 @@ import {
   KeyRound,
   LogOut,
   MessageSquareCode,
+  Package,
   Play,
+  Power,
   RefreshCw,
+  RotateCw,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -26,7 +29,15 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { api, DashboardState, DownloadProgress, GroupItem, MediaSettings } from "./api";
+import {
+  api,
+  CodexManifest,
+  DashboardState,
+  DownloadProgress,
+  GroupItem,
+  MediaSettings,
+} from "./api";
+import TourOverlay, { TourStep } from "./TourOverlay";
 
 type TabKey = "home" | "guide" | "keys" | "media" | "settings";
 type RoleKey = "chat" | "image" | "video";
@@ -39,13 +50,27 @@ export default function App() {
   const [tab, setTab] = useState<TabKey>("home");
   const [dash, setDash] = useState<DashboardState | null>(null);
   const [busy, setBusy] = useState<string>("");
-  const [toast, setToast] = useState<{ kind: "ok" | "err" | "warn"; text: string } | null>(null);
+  const [toast, setToast] = useState<{
+    kind: "ok" | "err" | "warn";
+    text: string;
+    showRestart?: boolean;
+  } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string>("");
   const [dlProgress, setDlProgress] = useState<DownloadProgress | null>(null);
   const [logoBroken, setLogoBroken] = useState(false);
 
-  // 代理商首次未配置 agent.json 时的域名输入
-  const [agentDomainInput, setAgentDomainInput] = useState("");
+  // 悬浮交互式一步步引导状态
+  const [tourOpen, setTourOpen] = useState(false);
+  const [tourIndex, setTourIndex] = useState(0);
+  const [autoTourChecked, setAutoTourChecked] = useState(false);
+
+  // Codex 官方安装包与版本中心弹窗
+  const [versionModalOpen, setVersionModalOpen] = useState(false);
+  const [manifest, setManifest] = useState<CodexManifest | null>(null);
+  const [loadingManifest, setLoadingManifest] = useState(false);
+
+  // Codex 启动器首次未配置 site.json 时的域名输入
+  const [siteDomainInput, setSiteDomainInput] = useState("");
 
   // 登录与分组状态
   const [username, setUsername] = useState("");
@@ -84,8 +109,10 @@ export default function App() {
   const [autoSyncModels, setAutoSyncModels] = useState(true);
   const [remoteCatalogURL, setRemoteCatalogURL] = useState("");
   const [offlineDownloadURL, setOfflineDownloadURL] = useState("");
+  const [manifestURL, setManifestURL] = useState("");
 
-  const notify = (kind: "ok" | "err" | "warn", text: string) => setToast({ kind, text });
+  const notify = (kind: "ok" | "err" | "warn", text: string, showRestart = false) =>
+    setToast({ kind, text, showRestart });
 
   const applyDashboard = (d: DashboardState) => {
     setDash(d);
@@ -99,6 +126,7 @@ export default function App() {
     if (d.is_root) {
       setRemoteCatalogURL(d.config.remote_catalog_url || "");
       setOfflineDownloadURL(d.config.offline_download_url || "");
+      setManifestURL(d.config.manifest_url || "");
     }
   };
 
@@ -106,6 +134,14 @@ export default function App() {
     try {
       const d = await api.getDashboard();
       applyDashboard(d);
+      if (!autoTourChecked) {
+        setAutoTourChecked(true);
+        // 首次打开且尚未完成引导（且启动器已配好站点域名）时，自动启动悬浮一步步引导
+        if (d.site.agent_configured && !d.config.tour_completed && !d.config.guide_dismissed) {
+          setTourIndex(0);
+          setTourOpen(true);
+        }
+      }
     } catch (e: any) {
       notify("err", String(e?.message || e));
     }
@@ -124,6 +160,58 @@ export default function App() {
     };
   }, []);
 
+  const brand = dash?.site.brand_name || "6606.ai";
+
+  const tourSteps = useMemo<TourStep[]>(
+    () => [
+      {
+        id: "tour-codex",
+        tab: "home",
+        title: "第 1 步：检查或安装官方原版 Codex",
+        description:
+          "这里显示你的电脑是否已装好官方原版 Codex。如果还没装，或者想选其他版本，点「安装包与版本」就能直接下载到当前目录并自动弹出安装窗口。",
+        tip: "安装完成后记得点右上角「刷新状态」，装好后会自动跟随官方更新。",
+      },
+      {
+        id: "tour-login",
+        tab: "keys",
+        title: `第 2 步：登录 ${brand} 账号自动拉取分组`,
+        description: `在这里输入你的 ${brand} 账号和密码点登录，程序会自动读取你账号下所有可用分组和倍率，不用自己去网页翻来翻去。`,
+        tip: "还没账号？点左下角中转站快捷入口里的「官网」就能直接打开注册和充值。",
+      },
+      {
+        id: "tour-chat-key",
+        tab: "keys",
+        title: "第 3 步：一键创建 0.4X 对话密钥（必填）",
+        description:
+          "登录成功后，这里会自动选中推荐的 0.4X 对话分组，点「一键获取/创建并保存」即可自动复用或创建密钥（也可以切到「手动粘贴密钥」）。往下滑还能顺手绑生图和视频分组密钥。",
+      },
+      {
+        id: "tour-media",
+        tab: "media",
+        title: "第 4 步：设置 Codex 聊天画图与做视频习惯",
+        description:
+          "配好生图/视频密钥后，在这里选「每次先问我用哪个模型」还是「直接用默认模型」。以后在 Codex 聊天框里打字说画图或做视频，它会自动调用并保存到你选的文件夹。",
+      },
+      {
+        id: "tour-apply",
+        tab: "home",
+        title: "第 5 步：点「一键应用配置并启用」",
+        description:
+          "回到首页点这个蓝色大按钮，程序会自动按你的对话密钥拉取最新模型、写入配置并装好内置生图/生视频插件（首次会弹一次系统管理员确认，点「是」即可）。",
+        tip: "应用前如果 Codex 正在运行，先点一下红色「关闭 Codex」。",
+      },
+      {
+        id: "tour-launch-shortcuts",
+        tab: "home",
+        title: "第 6 步：启动 / 重启 Codex，开始使用！",
+        description:
+          "配置生效后，直接点「启动 Codex」或「重启 Codex」就能打开用了！左下角还随时放着中转站官网、文档和线路一键复制快捷键，关闭窗口会自动最小化在后台随时待命。",
+      },
+    ],
+    [brand]
+  );
+
   const run = async (label: string, fn: () => Promise<void>) => {
     setBusy(label);
     setToast(null);
@@ -133,6 +221,19 @@ export default function App() {
       notify("err", String(e?.message || e));
     } finally {
       setBusy("");
+    }
+  };
+
+  const openVersionCenter = async () => {
+    setVersionModalOpen(true);
+    setLoadingManifest(true);
+    try {
+      const m = await api.fetchCodexVersions();
+      setManifest(m);
+    } catch (e: any) {
+      notify("err", String(e?.message || e));
+    } finally {
+      setLoadingManifest(false);
     }
   };
 
@@ -178,9 +279,9 @@ export default function App() {
     });
   };
 
-  const handleSaveAgentDomain = () =>
-    run("正在写入 agent.json 并自动拉取代理商站点配置...", async () => {
-      const res = await api.configureAgentDomain(agentDomainInput);
+  const handleSaveSiteDomain = () =>
+    run("正在写入 site.json 并自动拉取站点配置...", async () => {
+      const res = await api.configureAgentDomain(siteDomainInput);
       applyDashboard(res.dashboard);
       notify("ok", res.message);
     });
@@ -249,9 +350,18 @@ export default function App() {
       notify("ok", res.message);
     });
 
-  const handleDownloadAndInstallCodex = () =>
-    run("正在准备下载或打开 Codex 离线安装包...", async () => {
-      const res = await api.downloadAndOpenCodexInstaller();
+  const handleDownloadVersion = (url: string, filename: string) =>
+    run("正在准备下载并打开官方 Codex 安装包...", async () => {
+      setVersionModalOpen(false);
+      const res = await api.downloadCodexVersion(url, filename);
+      applyDashboard(res.dashboard);
+      notify("ok", res.message);
+    });
+
+  const handleOfficialInstantInstall = () =>
+    run("正在通过官方渠道安装/更新最新 Codex...", async () => {
+      setVersionModalOpen(false);
+      const res = await api.installCodexViaOfficialSource();
       applyDashboard(res.dashboard);
       notify("ok", res.message);
     });
@@ -260,14 +370,14 @@ export default function App() {
     run("正在同步最新模型并启用配置（如弹出系统权限确认请点允许）...", async () => {
       const res = await api.applyLockAndActivate(offlinePath);
       applyDashboard(res.dashboard);
-      notify("ok", res.message);
+      notify("ok", res.message, true);
     });
 
   const handleSyncModels = () =>
     run("正在按对话密钥实时同步最新模型...", async () => {
       const res = await api.syncChatModelsNow();
       applyDashboard(res.dashboard);
-      notify("ok", res.message);
+      notify("ok", res.message, true);
     });
 
   const handleLaunch = () =>
@@ -276,6 +386,37 @@ export default function App() {
       applyDashboard(res.dashboard);
       notify("ok", res.message);
     });
+
+  const handleRestartCodex = () =>
+    run("正在彻底关闭并重新启动 Codex...", async () => {
+      const res = await api.restartCodex();
+      applyDashboard(res.dashboard);
+      notify("ok", res.message);
+    });
+
+  const handleCloseTour = async () => {
+    setTourOpen(false);
+    try {
+      const res = await api.setTourCompleted(true);
+      applyDashboard(res.dashboard);
+    } catch {}
+  };
+
+  const handleFinishTour = async () => {
+    setTourOpen(false);
+    setTab("home");
+    try {
+      const res = await api.setTourCompleted(true);
+      applyDashboard(res.dashboard);
+      notify("ok", "新手引导已完成！随时可以从左侧「小白新手指南」再次开启悬浮引导。");
+    } catch {}
+  };
+
+  const handleStartTour = () => {
+    setTourIndex(0);
+    setTab("home");
+    setTourOpen(true);
+  };
 
   const handleToggleGuideBanner = (dismissed: boolean) =>
     run("正在更新新手指南提示...", async () => {
@@ -300,27 +441,28 @@ export default function App() {
   if (!dash || !mediaForm) {
     return (
       <div style={{ padding: 40, textAlign: "center", color: "#475569" }}>
-        正在初始化 Codex 专属管家...
+        正在初始化 Codex 启动器...
       </div>
     );
   }
 
   const { site, config: cfg, codex, lock, is_root: isAdmin, setup_ready: setupReady } = dash;
-  const isAgentEdition = site.edition === "agent";
-  const brand = site.brand_name || "AI 平台";
+  const isLauncherEdition = site.edition === "agent";
   const platformName = dash.platform === "darwin" ? "macOS" : "Windows";
-  const adminBadgeLabel = isAgentEdition ? "站长管理员" : "Root 管理员";
+  const adminBadgeLabel = isLauncherEdition ? "站长管理员" : "Root 管理员";
+  const appTitle = isLauncherEdition ? `${brand} · Codex 启动器` : "6606 Codex 管家";
+  const minimizeOnClose = cfg.minimize_on_close !== false;
 
-  // 代理商版如果同目录 agent.json 尚未配置真实域名，展示超简洁的一行域名配置页
-  if (isAgentEdition && !site.agent_configured) {
+  // Codex 启动器版若尚未配置 site.json 域名，展示极简的一行域名配置页（零“代理商”字眼）
+  if (isLauncherEdition && !site.agent_configured) {
     return (
       <div style={{ maxWidth: 640, margin: "64px auto", padding: "0 20px" }}>
         <div className="card">
           <div className="card-title" style={{ fontSize: 19, marginBottom: 8 }}>
-            <Globe size={22} color="#2563eb" /> 代理商专版 · 首次域名配置
+            <Globe size={22} color="#2563eb" /> Codex 启动器 · 首次站点配置
           </div>
           <p className="card-sub" style={{ fontSize: 13.5 }}>
-            只需填写代理商自己的域名，软件会自动读取站点名称、Logo、专属线路和文档地址，无需写其他任何配置。
+            只需填写中转站域名，启动器会自动同步站点名称、Logo、专属线路和文档地址，无需手动写其他配置。
           </p>
 
           {site.agent_init_error && (
@@ -336,28 +478,28 @@ export default function App() {
           )}
 
           <div className="field">
-            <label>代理商站点域名（例如 https://ai.example.com 或 ai.example.com）</label>
+            <label>中转站域名（例如 https://ai.example.com 或 ai.example.com）</label>
             <input
               className="input"
-              placeholder="https://你的代理商域名.com"
-              value={agentDomainInput}
-              onChange={(e) => setAgentDomainInput(e.target.value)}
+              placeholder="https://你的中转站域名.com"
+              value={siteDomainInput}
+              onChange={(e) => setSiteDomainInput(e.target.value)}
             />
           </div>
 
           <div className="row" style={{ marginBottom: 16 }}>
             <button
               className="btn btn-primary"
-              disabled={!!busy || !agentDomainInput.trim()}
-              onClick={handleSaveAgentDomain}
+              disabled={!!busy || !siteDomainInput.trim()}
+              onClick={handleSaveSiteDomain}
             >
-              <Sparkles size={15} /> 保存到 agent.json 并自动加载
+              <Sparkles size={15} /> 保存到 site.json 并自动加载
             </button>
             <button
               className="btn"
               disabled={!!busy}
               onClick={() =>
-                run("正在重新读取 agent.json...", async () => {
+                run("正在重新读取 site.json...", async () => {
                   const res = await api.reloadAgentSite();
                   applyDashboard(res.dashboard);
                 })
@@ -368,11 +510,11 @@ export default function App() {
           </div>
 
           <div className="guide-banner" style={{ marginBottom: 0 }}>
-            <strong>分发给客户的方法（超简单）：</strong>
+            <strong>打包分发说明：</strong>
             <div style={{ fontSize: 12.5, marginTop: 6 }}>
-              1. 填好上面的域名后，软件会在同目录自动生成 <span className="mono">{site.agent_config_path || "agent.json"}</span>（内容只有一行 <span className="mono">{`{"domain": "https://你的域名"}`}</span>）。
+              1. 填好上面的域名后，同目录会自动生成 <span className="mono">{site.agent_config_path || "site.json"}</span>（只需一行 <span className="mono">{`{"domain": "https://你的域名"}`}</span>）。
               <br />
-              2. 把本程序和这个 <span className="mono">agent.json</span> 放进同一个文件夹压缩发给客户，客户打开后直接就是您的专属品牌软件，绝不显示本初始化页！
+              2. 把本启动器和 <span className="mono">site.json</span> 放在同一文件夹发给用户，用户打开后直接就是您的专属品牌界面！
             </div>
           </div>
         </div>
@@ -381,7 +523,8 @@ export default function App() {
   }
 
   const activeRouteObj =
-    site.routes.find((r) => r.id === cfg.route) || site.routes[0] || { id: "primary", name: "专属主线", url: site.site_url, description: "" };
+    site.routes.find((r) => r.id === cfg.route) ||
+    site.routes[0] || { id: "primary", name: "专属主线", url: site.site_url, description: "" };
 
   const step1Done = codex.installed;
   const step2Done = cfg.chat.configured;
@@ -393,12 +536,13 @@ export default function App() {
     title: string,
     subtitle: string,
     icon: React.ReactNode,
-    requiredTag: string
+    requiredTag: string,
+    tourId?: string
   ) => {
     const slot = cfg[role];
     const mode = roleTab[role];
     return (
-      <div className="card" key={role}>
+      <div className="card" key={role} data-tour={tourId}>
         <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
           <div className="card-title" style={{ margin: 0 }}>
             {icon}
@@ -555,10 +699,10 @@ export default function App() {
           </div>
           <div style={{ minWidth: 0 }}>
             <div className="brand-title" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {brand} Codex
+              {isLauncherEdition ? `${brand}` : "6606 Codex 管家"}
             </div>
             <div className="brand-sub">
-              {isAgentEdition ? `专属定制版 · ${platformName}` : `创无界专版 · ${platformName}`}
+              {isLauncherEdition ? `Codex 启动器 · ${platformName}` : `创无界专版 · ${platformName}`}
             </div>
             {isAdmin && (
               <div className="root-pill">
@@ -584,7 +728,7 @@ export default function App() {
           <Settings size={17} /> {isAdmin ? "线路与管理员高级" : "线路与模型设置"}
         </button>
 
-        {/* 左侧菜单常驻：中转站网址与线路快捷入口（自动跟随主站或代理商域名） */}
+        {/* 左侧菜单常驻：中转站网址与线路快捷入口 */}
         <div className="sidebar-shortcuts">
           <div className="shortcut-heading">{brand} 中转站快捷入口</div>
 
@@ -635,9 +779,16 @@ export default function App() {
           <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             当前线路：{activeRouteObj.name}
           </div>
-          <div style={{ marginTop: 4 }}>
+          <div style={{ marginTop: 3 }}>
             接入状态：{setupReady ? "🟢 已就绪" : "🟡 待配置"}
           </div>
+          <button
+            className="quit-btn"
+            title="点右上角 × 默认最小化不退出；点这里彻底退出后台进程"
+            onClick={() => api.quitApp()}
+          >
+            <Power size={12} /> 彻底退出程序
+          </button>
         </div>
       </aside>
 
@@ -645,36 +796,41 @@ export default function App() {
         <div className="topbar">
           <div>
             <h1 className="page-title">
-              {tab === "home" && `欢迎使用 ${brand} Codex 管家`}
-              {tab === "guide" && "小白新手指南（跟着 5 步点就能用）"}
+              {tab === "home" && `欢迎使用 ${appTitle}`}
+              {tab === "guide" && "小白新手指南（图文步骤 + 悬浮手把手引导）"}
               {tab === "keys" && `${brand} 账号登录与多分组密钥`}
               {tab === "media" && "Codex 内置生图与生视频设置"}
-              {tab === "settings" && (isAdmin ? "线路、模型与管理员设置" : `${brand} 线路与默认模型设置`)}
+              {tab === "settings" && (isAdmin ? "线路、启动与管理员设置" : `${brand} 线路与基础设置`)}
             </h1>
             <p className="page-desc">
               {tab === "home" && "自动下载安装官方原版 Codex、一键同步最新模型，支持在对话框直接画图与做视频"}
-              {tab === "guide" && "每一步都写得清清楚楚，做完哪一步会自动打绿勾，完全不怕迷路"}
+              {tab === "guide" && "点击「开启漂浮一步步引导」会直接在屏幕上高亮圈出每个按钮带你走一遍"}
               {tab === "keys" && "对话、生图、视频三组密钥分开配置，全系统加密保存"}
               {tab === "media" && "在 Codex 聊天框说一句话就能出图、改图、做视频，支持每次询问模型或用默认模型"}
-              {tab === "settings" && `切换 ${brand} 专属线路，调整默认对话模型与思考深度`}
+              {tab === "settings" && "切换线路、调整默认模型与思考深度，以及设置开机自启和关闭最小化"}
             </p>
           </div>
-          <button
-            className="btn btn-sm"
-            disabled={!!busy}
-            onClick={() =>
-              run("正在刷新状态...", async () => {
-                if (isAgentEdition) {
-                  const res = await api.reloadAgentSite();
-                  applyDashboard(res.dashboard);
-                } else {
-                  await refresh();
-                }
-              })
-            }
-          >
-            <RefreshCw size={14} /> 刷新状态
-          </button>
+          <div className="row">
+            <button className="btn btn-sm" onClick={handleStartTour}>
+              <Sparkles size={14} color="#2563eb" /> 一步步引导
+            </button>
+            <button
+              className="btn btn-sm"
+              disabled={!!busy}
+              onClick={() =>
+                run("正在刷新状态...", async () => {
+                  if (isLauncherEdition) {
+                    const res = await api.reloadAgentSite();
+                    applyDashboard(res.dashboard);
+                  } else {
+                    await refresh();
+                  }
+                })
+              }
+            >
+              <RefreshCw size={14} /> 刷新状态
+            </button>
+          </div>
         </div>
 
         {site.agent_init_error && (
@@ -721,13 +877,20 @@ export default function App() {
         {toast && (
           <div className={`toast ${toast.kind}`}>
             <span>{toast.text}</span>
-            <button
-              className="btn btn-sm"
-              style={{ padding: "2px 8px" }}
-              onClick={() => setToast(null)}
-            >
-              关闭
-            </button>
+            <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+              {toast.showRestart && codex.installed && (
+                <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={handleRestartCodex}>
+                  <RotateCw size={13} /> 立即重启 Codex
+                </button>
+              )}
+              <button
+                className="btn btn-sm"
+                style={{ padding: "2px 8px" }}
+                onClick={() => setToast(null)}
+              >
+                关闭
+              </button>
+            </div>
           </div>
         )}
 
@@ -763,15 +926,15 @@ export default function App() {
                 <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
                   <div>
                     <div style={{ fontWeight: 700, fontSize: 14.5, marginBottom: 4 }}>
-                      👋 第一次用？跟着 4 步点完马上就能用（大白话版）
+                      👋 第一次用？点右边「开启悬浮一步步引导」手把手带你走一遍！
                     </div>
                     <div style={{ fontSize: 12.5, color: "#1e40af" }}>
-                      ① 没装 Codex 先点「下载并安装 Codex」→ ② 去左侧「账号与分组密钥」登录 {brand} 自动建对话密钥（可选绑生图/视频密钥）→ ③ 点下方「一键应用配置并启用」→ ④ 点「启动 Codex」开始聊天画图做视频！
+                      ① 检查/下载安装 Codex → ② 登录 {brand} 自动建 0.4X 对话密钥（可选绑生图/视频密钥）→ ③ 点「一键应用配置并启用」→ ④ 点「启动 / 重启 Codex」直接开用！
                     </div>
                   </div>
                   <div className="row" style={{ flexShrink: 0 }}>
-                    <button className="btn btn-sm btn-primary" onClick={() => setTab("guide")}>
-                      看详细分步指南
+                    <button className="btn btn-sm btn-primary" onClick={handleStartTour}>
+                      <Sparkles size={13} /> 开启悬浮一步步引导
                     </button>
                     <button
                       className="btn btn-sm"
@@ -786,7 +949,8 @@ export default function App() {
             )}
 
             <div className="grid-3">
-              <div className="card" style={{ marginBottom: 0 }}>
+              {/* 卡片 1：不管是否已装，始终保留「安装包与版本」入口！ */}
+              <div className="card" style={{ marginBottom: 0 }} data-tour="tour-codex">
                 <div className="card-title">1. 官方原版 Codex</div>
                 <div style={{ marginBottom: 8 }}>
                   <span className={`badge ${codex.installed ? "ok" : "warn"}`}>
@@ -796,37 +960,25 @@ export default function App() {
                 </div>
                 <div style={{ fontSize: 12, color: "#64748b", marginBottom: 10 }}>
                   {codex.installed
-                    ? "已就绪！后续会直接跟随官方自动更新，无需重装。"
+                    ? "已就绪！后续自动跟随官方更新，也可随时点下方按版本下载离线包或覆盖升级。"
                     : codex.offline_package_path
-                    ? "检测到当前目录已附带离线安装包，点下面按钮直接打开安装。"
-                    : "点下面按钮将自动下载官方离线包到当前目录，下完自动打开安装界面。"}
+                    ? "当前目录已附带离线包，点下面按钮直接打开安装窗口。"
+                    : "点击下方按钮查看并下载官方安装包到当前目录，下完自动打开安装界面。"}
                 </div>
                 <div className="row">
-                  {!codex.installed && (
-                    <button
-                      className="btn btn-sm btn-primary"
-                      disabled={!!busy}
-                      onClick={handleDownloadAndInstallCodex}
-                    >
-                      <Download size={14} />
-                      {codex.offline_package_path ? "打开本地安装包" : "下载并安装 Codex"}
-                    </button>
-                  )}
-                  {!codex.installed && (
-                    <button
-                      className="btn btn-sm"
-                      disabled={!!busy}
-                      onClick={() => run("正在打开官方商店/下载页...", () => api.openOfficialDownload())}
-                    >
-                      官方商店
-                    </button>
-                  )}
+                  <button
+                    className={`btn btn-sm ${codex.installed ? "" : "btn-primary"}`}
+                    disabled={!!busy}
+                    onClick={openVersionCenter}
+                  >
+                    <Package size={14} /> 安装包与版本
+                  </button>
                   {codex.running && (
                     <button
                       className="btn btn-sm btn-danger"
                       disabled={!!busy}
                       onClick={() =>
-                        run("正在关闭 Codex...", async () => {
+                        run("正在正常关闭 Codex（不再重启）...", async () => {
                           const res = await api.stopCodex();
                           applyDashboard(res.dashboard);
                           notify("ok", res.message);
@@ -871,7 +1023,7 @@ export default function App() {
                 ) : (
                   <div style={{ fontSize: 12, color: "#64748b" }}>
                     {setupReady
-                      ? `${brand} 专线与内置生图/生视频功能均已就绪，点下方「启动 Codex」即可开始使用。`
+                      ? `${brand} 专线与内置生图/生视频功能均已就绪，点下方「启动 / 重启 Codex」即可开始使用。`
                       : "配好对话密钥后，点下方「一键应用配置并启用」即可自动完成全部对接。"}
                   </div>
                 )}
@@ -901,11 +1053,12 @@ export default function App() {
                 <Sparkles size={17} color="#2563eb" /> 快捷操作
               </div>
               <p className="card-sub">
-                配置好对话密钥后点一次「一键应用配置并启用」即可自动同步最新模型并启用生图/生视频功能。以后 {brand} 上新模型，点「同步最新模型」就能直接用上。
+                配置好对话密钥后点一次「一键应用配置并启用」即可同步最新模型并启用生图/生视频功能；每次改完配置或同步新模型后，直接点「重启 Codex」即可立即生效！
               </p>
               <div className="row">
                 <button
                   className="btn btn-primary"
+                  data-tour="tour-apply"
                   disabled={!!busy || !cfg.chat.configured || !codex.installed}
                   onClick={handleApplyConfig}
                 >
@@ -918,13 +1071,22 @@ export default function App() {
                 >
                   <RefreshCw size={15} /> 同步最新模型
                 </button>
-                <button
-                  className="btn btn-success"
-                  disabled={!!busy || !codex.installed}
-                  onClick={handleLaunch}
-                >
-                  <Play size={15} /> 启动 Codex
-                </button>
+                <div className="row" style={{ gap: 8 }} data-tour="tour-launch-shortcuts">
+                  <button
+                    className="btn btn-success"
+                    disabled={!!busy || !codex.installed}
+                    onClick={handleLaunch}
+                  >
+                    <Play size={15} /> 启动 Codex
+                  </button>
+                  <button
+                    className="btn"
+                    disabled={!!busy || !codex.installed}
+                    onClick={handleRestartCodex}
+                  >
+                    <RotateCw size={15} /> 重启 Codex
+                  </button>
+                </div>
                 {!cfg.chat.configured && (
                   <button className="btn" onClick={() => setTab("keys")}>
                     <KeyRound size={15} /> 去登录 / 填密钥 →
@@ -947,18 +1109,23 @@ export default function App() {
               <div className="row" style={{ justifyContent: "space-between" }}>
                 <div>
                   <div className="card-title" style={{ color: "#1e3a8a", marginBottom: 4 }}>
-                    <BookOpen size={17} /> 跟着下面 5 步走，零基础也能 3 分钟配好！
+                    <BookOpen size={17} /> 跟着下面 5 步走，或直接开启“漂浮一步步引导”！
                   </div>
                   <div style={{ fontSize: 12.5, color: "#1e40af" }}>
-                    每完成一步前面会自动亮起绿勾 ✅；如果你已经熟悉操作，可以关闭首页顶部的引导提示。
+                    悬浮引导会自动高亮每个按钮并帮你切页面，点「下一步」一路跟着走就能全部配好。
                   </div>
                 </div>
-                <button
-                  className="btn btn-sm"
-                  onClick={() => handleToggleGuideBanner(!cfg.guide_dismissed)}
-                >
-                  {cfg.guide_dismissed ? "重新在首页显示引导" : "关闭首页引导提示"}
-                </button>
+                <div className="row">
+                  <button className="btn btn-sm btn-primary" onClick={handleStartTour}>
+                    <Sparkles size={14} /> 开启漂浮一步步引导
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => handleToggleGuideBanner(!cfg.guide_dismissed)}
+                  >
+                    {cfg.guide_dismissed ? "重新在首页显示引导" : "关闭首页引导提示"}
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -972,19 +1139,16 @@ export default function App() {
                   </span>
                 </div>
                 <p className="step-desc">
-                  软件本体使用的是 OpenAI 官方原版客户端，装好后以后会自动跟着官方升级，不会过时。
+                  支持从定时自动同步的官方版本库按版本下载到当前目录并自动弹出安装窗口，也支持通过微软商店 / 官方直链安装。
                 </p>
                 <ol className="step-detail-list">
-                  <li>点击下方蓝色按钮 <strong>「一键下载并安装 Codex」</strong>。</li>
-                  <li>如果当前文件夹里还没有安装包，管家会自动从服务器下载到当前目录，顶部会出现 <strong>「下载 Codex 中.....」</strong> 进度条。</li>
-                  <li>下载完成后会自动为您打开官方安装窗口，您只需在弹出窗口里点一下 <strong>「安装」</strong>（Mac 用户把图标拖进「应用程序」文件夹）。</li>
-                  <li>安装完成后回到本管家，点右上角 <strong>「刷新状态」</strong>，看到变成绿色的「已安装」就进入第二步！</li>
+                  <li>点击下方 <strong>「打开安装包与版本中心」</strong>，选择最新版（或你想装的指定版本）点下载。</li>
+                  <li>顶部会出现 <strong>「下载 Codex 中.....」</strong> 实时进度条，下载完自动为您打开官方安装窗口，您点一下 <strong>「安装」</strong> 即可。</li>
+                  <li>装完回到本软件点右上角 <strong>「刷新状态」</strong>，变绿后进入第二步！</li>
                 </ol>
-                {!step1Done && (
-                  <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={handleDownloadAndInstallCodex}>
-                    <Download size={14} /> 一键下载并安装 Codex
-                  </button>
-                )}
+                <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={openVersionCenter}>
+                  <Package size={14} /> 打开安装包与版本中心
+                </button>
               </div>
             </div>
 
@@ -997,14 +1161,11 @@ export default function App() {
                     {step2Done ? `已完成（${cfg.chat.group_name}）` : "待完成"}
                   </span>
                 </div>
-                <p className="step-desc">
-                  让 Codex 连上 {brand} 专属高速专线，省去自己翻网页复制密钥的麻烦。
-                </p>
+                <p className="step-desc">让 Codex 连上 {brand} 专属高速专线，免去手动翻网页复制密钥的麻烦。</p>
                 <ol className="step-detail-list">
-                  <li>如果还没有 {brand} 账号，先点左侧菜单底部的 <strong>「官网」</strong> 快捷入口注册并充值一点余额。</li>
-                  <li>点击左侧 <strong>「账号与分组密钥」</strong>，输入你的 {brand} 账号和密码点 <strong>「登录并拉取分组」</strong>。</li>
-                  <li>在第一张卡片 <strong>「对话与写代码密钥」</strong> 里，选择你要用的分组（如有 0.4X 会自动标星推荐），直接点 <strong>「一键获取/创建并保存」</strong>！</li>
-                  <li>如果你已经在网页建好了密钥，也可以切到「手动粘贴密钥」，把 <span className="mono">sk-...</span> 粘进去点「核验并保存」。</li>
+                  <li>如果还没有 {brand} 账号，先点左侧菜单底部的 <strong>「官网」</strong> 注册并充值余额。</li>
+                  <li>进入左侧 <strong>「账号与分组密钥」</strong>，登录你的 {brand} 账号。</li>
+                  <li>在第一张卡片选中推荐的 <strong>0.4X 分组</strong>，点 <strong>「一键获取/创建并保存」</strong>（或切到「手动粘贴密钥」填入 <span className="mono">sk-...</span>）。</li>
                 </ol>
                 <button className="btn btn-sm btn-primary" onClick={() => setTab("keys")}>
                   马上去配置对话密钥 <ArrowRight size={14} />
@@ -1021,12 +1182,10 @@ export default function App() {
                     {step3Done ? "已配置多媒体密钥" : "选填"}
                   </span>
                 </div>
-                <p className="step-desc">
-                  配好之后，你在 Codex 聊天框里直接打字就能画图、改图、做视频，并且自动保存到你电脑里！
-                </p>
+                <p className="step-desc">配好后在 Codex 对话框里打字就能直接出图、改图、做视频，并自动下载保存到电脑。</p>
                 <ol className="step-detail-list">
-                  <li>同样在 <strong>「账号与分组密钥」</strong> 页面，往下滑找到 <strong>「图像生成分组密钥」</strong> 和 <strong>「视频生成分组密钥」</strong>，分别选好对应分组点「一键获取/创建并保存」。</li>
-                  <li>再去左侧 <strong>「生图与生视频设置」</strong>，选择你喜欢的习惯：<strong>「每次出图/做视频前先问我用哪个模型」</strong>（最稳妥防乱花钱）或 <strong>「直接使用默认模型」</strong>，顺便挑一个保存作品的文件夹。</li>
+                  <li>在 <strong>「账号与分组密钥」</strong> 下方给「图像生成」和「视频生成」分别选好分组并一键保存。</li>
+                  <li>去 <strong>「生图与生视频设置」</strong> 选择「每次先问我用哪个模型」或「直接用默认模型」，并选好保存目录。</li>
                 </ol>
                 <div className="row">
                   <button className="btn btn-sm" onClick={() => setTab("keys")}>
@@ -1048,13 +1207,10 @@ export default function App() {
                     {step4Done ? "已完成" : "待完成"}
                   </span>
                 </div>
-                <p className="step-desc">
-                  这一步会自动把最新模型列表和内置生图/生视频插件全部配到位。
-                </p>
+                <p className="step-desc">自动按密钥拉取最新模型并启用内置生图/生视频插件。</p>
                 <ol className="step-detail-list">
-                  <li>如果 Codex 正在运行，先保存工作并在首页点一下红色的 <strong>「关闭 Codex」</strong>。</li>
-                  <li>点击首页蓝色的 <strong>「一键应用配置并启用」</strong> 按钮。</li>
-                  <li>系统会弹出一次管理员确认弹窗（Windows 点「是」，Mac 输一下开机密码点「好」），几秒钟就全部写好！</li>
+                  <li>如 Codex 正在运行，先点首页红色 <strong>「关闭 Codex」</strong>（已优化为正常退场，不再自动重启）。</li>
+                  <li>点蓝色 <strong>「一键应用配置并启用」</strong>，遇到系统权限确认弹窗点「是 / 允许」。</li>
                 </ol>
                 <button className="btn btn-sm btn-primary" onClick={() => setTab("home")}>
                   回到首页一键启用 <ArrowRight size={14} />
@@ -1065,18 +1221,16 @@ export default function App() {
             <div className="step-card">
               <div className="step-num">5</div>
               <div className="step-body">
-                <div className="step-title">第五步：点击「启动 Codex」开始聊天、写代码、出图做视频！</div>
-                <p className="step-desc">
-                  一切就绪！以后直接从这里点「启动 Codex」（或者从开始菜单/应用程序里打开）就能用。
-                </p>
-                <ol className="step-detail-list">
-                  <li>打开 Codex 新建聊天，模型下拉框里就能直接选你 {brand} 分组里的最新对话模型。</li>
-                  <li>想画图时，直接打字说：<em>“帮我画一张科技感网站封面图”</em>；想做视频时说：<em>“帮我生成一个 5 秒产品展示视频”</em>，它会按你的设置询问或直接出图存盘！</li>
-                  <li>如果某天觉得访问有点卡，可以去左侧 <strong>「线路与模型设置」</strong> 切换其他可用线路，再点一次「一键应用配置并启用」即可。</li>
-                </ol>
-                <button className="btn btn-sm btn-success" disabled={!!busy || !codex.installed} onClick={handleLaunch}>
-                  <Play size={14} /> 立即启动 Codex
-                </button>
+                <div className="step-title">第五步：点「启动 / 重启 Codex」，开用！</div>
+                <p className="step-desc">改完配置或同步新模型后随时点「重启 Codex」即可立即生效。</p>
+                <div className="row">
+                  <button className="btn btn-sm btn-success" disabled={!!busy || !codex.installed} onClick={handleLaunch}>
+                    <Play size={14} /> 启动 Codex
+                  </button>
+                  <button className="btn btn-sm" disabled={!!busy || !codex.installed} onClick={handleRestartCodex}>
+                    <RotateCw size={14} /> 重启 Codex
+                  </button>
+                </div>
               </div>
             </div>
           </>
@@ -1085,7 +1239,7 @@ export default function App() {
         {/* ==================== 账号与分组密钥 ==================== */}
         {tab === "keys" && (
           <>
-            <div className="card">
+            <div className="card" data-tour="tour-login">
               <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
                 <div className="card-title" style={{ margin: 0 }}>
                   <CheckCircle2 size={17} color="#2563eb" /> {brand} 账号一键登录（自动拉取可用分组）
@@ -1151,7 +1305,8 @@ export default function App() {
               "对话与写代码密钥（主密钥）",
               "用于 Codex 本体写代码和对话。登录账号后会自动推荐倍率 0.4（0.4X）的分组，也支持手动粘贴密钥。",
               <MessageSquareCode size={17} color="#2563eb" />,
-              "必填"
+              "必填",
+              "tour-chat-key"
             )}
             {renderRoleCard(
               "image",
@@ -1173,7 +1328,7 @@ export default function App() {
         {/* ==================== 生图与生视频设置 ==================== */}
         {tab === "media" && (
           <>
-            <div className="card">
+            <div className="card" data-tour="tour-media">
               <div className="card-title">
                 <ImageIcon size={17} color="#059669" /> 生图交互方式与默认参数
               </div>
@@ -1369,7 +1524,7 @@ export default function App() {
           </>
         )}
 
-        {/* ==================== 线路与模型设置 ==================== */}
+        {/* ==================== 线路与基础设置 ==================== */}
         {tab === "settings" && (
           <>
             <div className="card">
@@ -1392,6 +1547,56 @@ export default function App() {
                     <div className="radio-card-desc">{r.url}/v1</div>
                   </div>
                 ))}
+              </div>
+            </div>
+
+            {/* 窗口最小化 + 开机自启 + 版本下载 */}
+            <div className="card">
+              <div className="card-title">软件运行与开机自启</div>
+              <p className="card-sub">默认点击右上角关闭按钮时最小化到任务栏保持待命，不直接结束进程。</p>
+
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>关闭窗口时自动最小化（不关闭进程）</div>
+                  <div style={{ fontSize: 12, color: "#64748b" }}>
+                    开启后点右上角 × 会缩到任务栏；真正要关闭程序请点左侧最底部的「彻底退出程序」。
+                  </div>
+                </div>
+                <button
+                  className={`btn btn-sm ${minimizeOnClose ? "btn-primary" : ""}`}
+                  disabled={!!busy}
+                  onClick={() =>
+                    run("正在保存关闭行为...", async () => {
+                      const res = await api.setMinimizeOnClose(!minimizeOnClose);
+                      applyDashboard(res.dashboard);
+                      notify("ok", res.message);
+                    })
+                  }
+                >
+                  {minimizeOnClose ? "已开启" : "已关闭"}
+                </button>
+              </div>
+
+              <div className="toggle-row" style={{ marginBottom: 0 }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>开机自动启动</div>
+                  <div style={{ fontSize: 12, color: "#64748b" }}>
+                    电脑开机后自动静默启动并最小化到任务栏，无需每次手动打开（无需管理员权限）。
+                  </div>
+                </div>
+                <button
+                  className={`btn btn-sm ${dash.auto_start_enabled ? "btn-primary" : ""}`}
+                  disabled={!!busy}
+                  onClick={() =>
+                    run("正在更新开机自启...", async () => {
+                      const res = await api.setAutoStart(!dash.auto_start_enabled);
+                      applyDashboard(res.dashboard);
+                      notify("ok", res.message);
+                    })
+                  }
+                >
+                  {dash.auto_start_enabled ? "已开启" : "未开启"}
+                </button>
               </div>
             </div>
 
@@ -1435,27 +1640,32 @@ export default function App() {
                     checked={autoSyncModels}
                     onChange={(e) => setAutoSyncModels(e.target.checked)}
                   />
-                  每次点「启动 Codex」时，自动按对话分组密钥同步最新模型列表
+                  每次点「启动 / 重启 Codex」时，自动按对话分组密钥同步最新模型列表
                 </label>
               </div>
 
-              <button
-                className="btn btn-primary"
-                disabled={!!busy}
-                onClick={() =>
-                  run("正在保存设置...", async () => {
-                    const res = await api.saveBasicSettings(
-                      defaultChatModel,
-                      defaultReasoning,
-                      autoSyncModels
-                    );
-                    applyDashboard(res.dashboard);
-                    notify("ok", res.message);
-                  })
-                }
-              >
-                保存基础设置
-              </button>
+              <div className="row">
+                <button
+                  className="btn btn-primary"
+                  disabled={!!busy}
+                  onClick={() =>
+                    run("正在保存设置...", async () => {
+                      const res = await api.saveBasicSettings(
+                        defaultChatModel,
+                        defaultReasoning,
+                        autoSyncModels
+                      );
+                      applyDashboard(res.dashboard);
+                      notify("ok", res.message);
+                    })
+                  }
+                >
+                  保存基础设置
+                </button>
+                <button className="btn" disabled={!!busy} onClick={openVersionCenter}>
+                  <Package size={15} /> 打开 Codex 官方安装包与版本中心
+                </button>
+              </div>
             </div>
 
             {/* 仅管理员账号登录时显示以下高级区域 */}
@@ -1463,23 +1673,33 @@ export default function App() {
               <>
                 <div className="card card-root">
                   <div className="card-title" style={{ color: "#92400e" }}>
-                    <Crown size={17} color="#d97706" /> {adminBadgeLabel}：服务器离线包与模型目录配置
+                    <Crown size={17} color="#d97706" /> {adminBadgeLabel}：官方包版本清单与后台配置
                   </div>
                   <p className="card-sub">
                     此区域仅登录 {adminBadgeLabel} 账号可见，普通用户端彻底隐藏。
                   </p>
 
-                  {isAgentEdition && (
+                  {isLauncherEdition && (
                     <div className="field">
-                      <label>当前代理商配置文件路径（只需填 domain 字段）</label>
+                      <label>当前站点配置文件路径（只需填 domain 字段）</label>
                       <div className="mono" style={{ padding: "8px 10px" }}>
-                        {site.agent_config_path || "agent.json"} → {site.site_url}
+                        {site.agent_config_path || "site.json"} → {site.site_url}
                       </div>
                     </div>
                   )}
 
                   <div className="field">
-                    <label>服务器 Codex 官方离线包下载地址（留空则走默认地址）</label>
+                    <label>Codex 官方包版本清单 JSON 地址（定时工作流自动更新，留空默认读 GitHub Release 清单）</label>
+                    <input
+                      className="input"
+                      placeholder="例如 https://cdn.6606.ai/codex/codex-manifest.json"
+                      value={manifestURL}
+                      onChange={(e) => setManifestURL(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="field">
+                    <label>备用单文件离线包下载地址（留空走默认地址）</label>
                     <input
                       className="input"
                       placeholder={`例如 ${site.site_url}/downloads/codex/ChatGPT-x64.msix`}
@@ -1525,7 +1745,11 @@ export default function App() {
                     disabled={!!busy}
                     onClick={() =>
                       run("正在保存管理员高级配置...", async () => {
-                        const res = await api.saveRootSettings(remoteCatalogURL, offlineDownloadURL);
+                        const res = await api.saveRootSettings(
+                          remoteCatalogURL,
+                          offlineDownloadURL,
+                          manifestURL
+                        );
                         applyDashboard(res.dashboard);
                         notify("ok", res.message);
                       })
@@ -1551,6 +1775,114 @@ export default function App() {
           </>
         )}
       </main>
+
+      {/* ==================== 悬浮交互式一步步新手引导 ==================== */}
+      <TourOverlay
+        active={tourOpen}
+        steps={tourSteps}
+        stepIndex={tourIndex}
+        onStepChange={setTourIndex}
+        onSwitchTab={(t) => setTab(t)}
+        onClose={handleCloseTour}
+        onFinish={handleFinishTour}
+      />
+
+      {/* ==================== Codex 官方安装包与版本选择弹窗 ==================== */}
+      {versionModalOpen && (
+        <div className="modal-mask" onClick={() => setVersionModalOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+              <div className="card-title" style={{ margin: 0, fontSize: 17 }}>
+                <Package size={19} color="#2563eb" /> Codex 官方安装包与版本中心
+              </div>
+              <button className="btn btn-sm" onClick={() => setVersionModalOpen(false)}>
+                <X size={14} /> 关闭
+              </button>
+            </div>
+
+            <div
+              style={{
+                background: "#f8fafc",
+                border: "1px solid #e2e8f0",
+                borderRadius: 10,
+                padding: "10px 12px",
+                marginBottom: 14,
+                fontSize: 13,
+              }}
+            >
+              本机当前状态：
+              <strong>
+                {codex.installed ? `已安装官方原版 v${codex.version}` : "尚未安装 Codex"}
+              </strong>
+              <span style={{ color: "#64748b", marginLeft: 8 }}>
+                （系统：{platformName} · 安装包下载到本软件目录后会自动打开安装窗口）
+              </span>
+            </div>
+
+            <div className="row" style={{ marginBottom: 14 }}>
+              <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={handleOfficialInstantInstall}>
+                <Download size={14} />
+                {dash.platform === "darwin" ? "直下 OpenAI 官方最新 .dmg" : "用微软商店(winget)一键装/更最新版"}
+              </button>
+              <button
+                className="btn btn-sm"
+                disabled={!!busy}
+                onClick={() => run("正在打开官方商店/下载页...", () => api.openOfficialDownload())}
+              >
+                <ExternalLink size={14} /> 打开官方商店/官网页面
+              </button>
+              <button className="btn btn-sm" disabled={loadingManifest} onClick={openVersionCenter}>
+                <RefreshCw size={13} /> 刷新版本列表
+              </button>
+            </div>
+
+            <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 8 }}>
+              可选官方离线安装包版本（下载到当前目录后自动打开安装）：
+            </div>
+
+            {loadingManifest ? (
+              <div style={{ padding: 20, textAlign: "center", color: "#64748b" }}>
+                正在获取最新官方版本列表...
+              </div>
+            ) : !manifest || manifest.packages.length === 0 ? (
+              <div style={{ padding: 16, color: "#64748b", fontSize: 13 }}>
+                暂未获取到离线镜像版本，请点击上方官方按钮直接安装。
+              </div>
+            ) : (
+              manifest.packages.map((pkg, idx) => (
+                <div className="ver-row" key={`${pkg.version}-${pkg.filename}-${idx}`}>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="row" style={{ gap: 6, marginBottom: 3 }}>
+                      <strong>{pkg.version}</strong>
+                      {pkg.is_latest && <span className="badge ok">最新版</span>}
+                      {pkg.source_tag && <span className="badge info">{pkg.source_tag}</span>}
+                      {pkg.size_mb && pkg.size_mb > 0 && (
+                        <span className="badge muted">{pkg.size_mb.toFixed(0)} MB</span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 12, color: "#64748b" }}>
+                      文件：<span className="mono">{pkg.filename}</span>
+                      {pkg.released_at ? ` · 同步于 ${pkg.released_at}` : ""}
+                    </div>
+                    {pkg.notes && (
+                      <div style={{ fontSize: 12, color: "#475569", marginTop: 3 }}>{pkg.notes}</div>
+                    )}
+                  </div>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    style={{ flexShrink: 0 }}
+                    disabled={!!busy}
+                    onClick={() => handleDownloadVersion(pkg.url, pkg.filename)}
+                  >
+                    <Download size={13} />
+                    {pkg.url.startsWith("local://") ? "打开安装" : "下载并安装"}
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -20,9 +20,10 @@ const (
 	ProviderID         = "cwj6606"
 	ProviderDisplay    = "创无界 6606"
 	MCPServerName      = "cwj6606_media"
-	DefaultWinCodexURL = "https://www.6606.ai/downloads/codex/ChatGPT-x64.msix"
-	DefaultMacArm64URL = "https://www.6606.ai/downloads/codex/Codex-arm64.dmg"
-	DefaultMacAmd64URL = "https://www.6606.ai/downloads/codex/Codex-amd64.dmg"
+	DefaultWinCodexURL  = "https://www.6606.ai/downloads/codex/ChatGPT-x64.msix"
+	DefaultMacArm64URL  = "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg"
+	DefaultMacAmd64URL  = "https://persistent.oaistatic.com/codex-app-prod/Codex-latest-x64.dmg"
+	DefaultManifestURL  = "https://github.com/Wolf-Totem/6606-ai-codex/releases/download/codex-packages/codex-manifest.json"
 )
 
 type Edition string
@@ -125,24 +126,24 @@ func SetStateDirOverride(dir string) {
 	runtimeMu.Unlock()
 }
 
-// NormalizeAgentDomain 规范化代理商域名（支持直接写 demo.example.com 或 https://demo.example.com）。
+// NormalizeAgentDomain 规范化站点域名（支持直接写 demo.example.com 或 https://demo.example.com）。
 func NormalizeAgentDomain(raw string) (siteURL string, host string, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", "", errors.New("代理商域名不能为空")
+		return "", "", errors.New("站点域名不能为空")
 	}
-	if strings.Contains(strings.ToLower(s), "your-agent-domain") || strings.Contains(s, "你的代理商域名") {
-		return "", "", errors.New("请先将 agent.json 中的示例域名替换为您真实的代理商域名")
+	if strings.Contains(strings.ToLower(s), "your-agent-domain") || strings.Contains(strings.ToLower(s), "your-site-domain") || strings.Contains(s, "你的代理商域名") || strings.Contains(s, "你的站点域名") {
+		return "", "", errors.New("请先将 site.json 中的示例域名替换为您真实的中转站域名")
 	}
 	if !strings.Contains(s, "://") {
 		s = "https://" + s
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Hostname() == "" {
-		return "", "", errors.New("代理商域名格式无效，请填写类似 https://ai.example.com 的域名")
+		return "", "", errors.New("站点域名格式无效，请填写类似 https://ai.example.com 的域名")
 	}
 	if u.Scheme != "https" && u.Scheme != "http" {
-		return "", "", errors.New("代理商域名仅支持 https 或 http 协议")
+		return "", "", errors.New("站点域名仅支持 https 或 http 协议")
 	}
 	if u.Scheme == "http" && u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" {
 		u.Scheme = "https"
@@ -180,9 +181,9 @@ func BuildAgentProfile(domainRaw, cfgPath, customOfflineURL string) (RuntimeProf
 			Edition:         EditionAgent,
 			AgentConfigPath: cfgPath,
 			AgentConfigured: false,
-			BrandName:       "Codex 代理商专版",
+			BrandName:       "Codex 启动器",
 			ShortBadge:      "AI",
-			PolicyMarker:    "# CodexAgent-Managed-Policy",
+			PolicyMarker:    "# CodexLauncher-Managed-Policy",
 		}, err
 	}
 	slug := AgentSlugFromHost(host)
@@ -209,44 +210,47 @@ func BuildAgentProfile(domainRaw, cfgPath, customOfflineURL string) (RuntimeProf
 		SkillName:       "agent-media",
 		StateSubDir:     "agent-" + slug,
 		CatalogFileName: "agent-" + slug + "-models.json",
-		PolicyMarker:    "# CodexAgent-Managed-Policy",
-		TokenPrefix:     "Codex-Agent",
+		PolicyMarker:    "# CodexLauncher-Managed-Policy",
+		TokenPrefix:     "Codex-Launcher",
 		Routes: []APIRouteOption{
 			{ID: "primary", Name: "专属接口主线", URL: siteURL, Description: siteURL},
 		},
 		DefaultOfflineURLs: map[string]string{
 			"windows":      siteURL + "/downloads/codex/ChatGPT-x64.msix",
-			"darwin_arm64": siteURL + "/downloads/codex/Codex-arm64.dmg",
-			"darwin_amd64": siteURL + "/downloads/codex/Codex-amd64.dmg",
+			"darwin_arm64": DefaultMacArm64URL,
+			"darwin_amd64": DefaultMacAmd64URL,
 		},
 	}, nil
 }
 
-// FindOrDefaultAgentConfigPath 在软件同目录（含 macOS .app 同级目录）与当前工作目录查找 agent.json。
+// FindOrDefaultAgentConfigPath 在软件同目录（含 macOS .app 同级目录）与当前工作目录查找 site.json（向下兼容 agent.json）。
 func FindOrDefaultAgentConfigPath() (foundPath string, defaultWritePath string) {
-	candidates := make([]string, 0, 5)
+	fileNames := []string{"site.json", "agent.json"}
+	dirs := make([]string, 0, 4)
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
-		candidates = append(candidates, filepath.Join(exeDir, "agent.json"))
-		// macOS: Foo.app/Contents/MacOS/CodexAgent -> Foo.app 同级目录
+		dirs = append(dirs, exeDir)
 		if runtime.GOOS == "darwin" && strings.Contains(exeDir, ".app/Contents/MacOS") {
 			appParent := filepath.Dir(filepath.Dir(filepath.Dir(exeDir)))
-			candidates = append(candidates, filepath.Join(appParent, "agent.json"))
+			dirs = append(dirs, appParent)
 		}
 	}
 	if wd, err := os.Getwd(); err == nil {
-		candidates = append(candidates, filepath.Join(wd, "agent.json"))
+		dirs = append(dirs, wd)
 	}
 
-	for _, p := range candidates {
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			return p, p
+	for _, dir := range dirs {
+		for _, fn := range fileNames {
+			p := filepath.Join(dir, fn)
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				return p, p
+			}
 		}
 	}
-	if len(candidates) > 0 {
-		return "", candidates[0]
+	if len(dirs) > 0 {
+		return "", filepath.Join(dirs[0], "site.json")
 	}
-	return "", "agent.json"
+	return "", "site.json"
 }
 
 func LoadAgentConfigFile() (*AgentFileConfig, string, error) {
@@ -261,7 +265,7 @@ func LoadAgentConfigFile() (*AgentFileConfig, string, error) {
 	raw = []byte(strings.TrimPrefix(string(raw), "\uFEFF"))
 	var cfg AgentFileConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, found, errors.New("agent.json 格式有误，请检查是否为合法 JSON，例如 {\"domain\": \"https://你的域名.com\"}")
+		return nil, found, errors.New("site.json 格式有误，请检查是否为合法 JSON，例如 {\"domain\": \"https://你的域名.com\"}")
 	}
 	return &cfg, found, nil
 }
@@ -332,9 +336,12 @@ type AppConfig struct {
 	DefaultChatModel    string           `json:"default_chat_model"`
 	DefaultReasoning    string           `json:"default_reasoning"`
 	AutoSyncModels      bool             `json:"auto_sync_models"`
+	MinimizeOnClose     *bool            `json:"minimize_on_close,omitempty"` // 默认 true：点右上角 × 自动最小化不退出
 	GuideDismissed      bool             `json:"guide_dismissed"`
+	TourCompleted       bool             `json:"tour_completed"`
 	RemoteCatalogURL    string           `json:"remote_catalog_url"`
 	OfflineDownloadURL  string           `json:"offline_download_url"`
+	ManifestURL         string           `json:"manifest_url"`
 	Chat                RoleSlot         `json:"chat"`
 	Image               RoleSlot         `json:"image"`
 	Video               RoleSlot         `json:"video"`
@@ -513,6 +520,7 @@ func Default() *AppConfig {
 	if len(allowed) > 0 {
 		activeURL = allowed[0]
 	}
+	trueVal := true
 	return &AppConfig{
 		Version:            1,
 		Edition:            prof.Edition,
@@ -523,6 +531,7 @@ func Default() *AppConfig {
 		AllowedAPIBaseURLs: allowed,
 		DefaultReasoning:   "medium",
 		AutoSyncModels:     true,
+		MinimizeOnClose:    &trueVal,
 		Media: MediaSettings{
 			ImageMode:           MediaModeAsk,
 			DefaultImageSize:    "1:1",
@@ -606,6 +615,10 @@ func (c *AppConfig) Normalize() {
 	}
 	if c.Media.DefaultVideoSeconds <= 0 {
 		c.Media.DefaultVideoSeconds = 5
+	}
+	if c.MinimizeOnClose == nil {
+		t := true
+		c.MinimizeOnClose = &t
 	}
 	if strings.TrimSpace(c.Media.OutputDir) == "" {
 		c.Media.OutputDir = DefaultOutputDir()

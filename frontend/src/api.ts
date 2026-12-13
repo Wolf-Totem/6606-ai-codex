@@ -54,9 +54,12 @@ export interface AppConfig {
   default_chat_model: string;
   default_reasoning: string;
   auto_sync_models: boolean;
+  minimize_on_close?: boolean;
   guide_dismissed: boolean;
+  tour_completed: boolean;
   remote_catalog_url: string;
   offline_download_url: string;
+  manifest_url: string;
   chat: RoleSlot;
   image: RoleSlot;
   video: RoleSlot;
@@ -74,6 +77,26 @@ export interface CodexStatus {
   running: boolean;
   offline_package_path: string;
   platform: string;
+}
+
+export interface CodexVersionItem {
+  version: string;
+  platform: string;
+  arch: string;
+  filename: string;
+  url: string;
+  sha256?: string;
+  size_mb?: number;
+  released_at?: string;
+  notes?: string;
+  is_latest?: boolean;
+  source_tag?: string;
+}
+
+export interface CodexManifest {
+  updated_at: string;
+  source: string;
+  packages: CodexVersionItem[];
 }
 
 export interface LockStatus {
@@ -111,6 +134,7 @@ export interface DashboardState {
   logged_in: boolean;
   is_root: boolean;
   user_role: number;
+  auto_start_enabled: boolean;
   platform: string;
 }
 
@@ -163,6 +187,10 @@ declare global {
           ClearRoleKey(role: string): Promise<ActionResult>;
           SetRoute(route: string): Promise<ActionResult>;
           SetGuideDismissed(dismissed: boolean): Promise<ActionResult>;
+          SetTourCompleted(done: boolean): Promise<ActionResult>;
+          SetMinimizeOnClose(enabled: boolean): Promise<ActionResult>;
+          SetAutoStart(enabled: boolean): Promise<ActionResult>;
+          QuitApp(): Promise<void>;
           OpenExternalURL(rawURL: string): Promise<void>;
           SaveMediaPreferences(media: MediaSettings): Promise<ActionResult>;
           SaveBasicSettings(
@@ -172,13 +200,18 @@ declare global {
           ): Promise<ActionResult>;
           SaveRootSettings(
             remoteCatalogURL: string,
-            offlineDownloadURL: string
+            offlineDownloadURL: string,
+            manifestURL: string
           ): Promise<ActionResult>;
           PickOfflinePackageFile(): Promise<string>;
           PickOutputDirectory(): Promise<string>;
+          FetchCodexVersions(): Promise<CodexManifest>;
+          DownloadCodexVersion(rawURL: string, filename: string): Promise<ActionResult>;
           DownloadAndOpenCodexInstaller(): Promise<ActionResult>;
+          InstallCodexViaOfficialSource(): Promise<ActionResult>;
           OpenOfficialDownload(): Promise<void>;
           StopCodex(): Promise<ActionResult>;
+          RestartCodex(): Promise<ActionResult>;
           SyncChatModelsNow(): Promise<ActionResult>;
           ApplyLockAndActivate(offlinePkgPath: string): Promise<ActionResult>;
           RepairUserMCP(): Promise<ActionResult>;
@@ -193,7 +226,7 @@ declare global {
 function backend() {
   const app = window.go?.main?.App;
   if (!app) {
-    throw new Error("未连接到本地管家服务，请通过桌面管家程序打开。");
+    throw new Error("未连接到本地管家服务，请通过桌面程序打开。");
   }
   return app;
 }
@@ -211,17 +244,25 @@ export const api = {
   clearRoleKey: (role: string) => backend().ClearRoleKey(role),
   setRoute: (route: string) => backend().SetRoute(route),
   setGuideDismissed: (dismissed: boolean) => backend().SetGuideDismissed(dismissed),
+  setTourCompleted: (done: boolean) => backend().SetTourCompleted(done),
+  setMinimizeOnClose: (enabled: boolean) => backend().SetMinimizeOnClose(enabled),
+  setAutoStart: (enabled: boolean) => backend().SetAutoStart(enabled),
+  quitApp: () => backend().QuitApp(),
   openExternalURL: (url: string) => backend().OpenExternalURL(url),
   saveMediaPreferences: (media: MediaSettings) => backend().SaveMediaPreferences(media),
   saveBasicSettings: (defaultChatModel: string, defaultReasoning: string, autoSync: boolean) =>
     backend().SaveBasicSettings(defaultChatModel, defaultReasoning, autoSync),
-  saveRootSettings: (remoteCatalogURL: string, offlineDownloadURL: string) =>
-    backend().SaveRootSettings(remoteCatalogURL, offlineDownloadURL),
+  saveRootSettings: (remoteCatalogURL: string, offlineDownloadURL: string, manifestURL: string) =>
+    backend().SaveRootSettings(remoteCatalogURL, offlineDownloadURL, manifestURL),
   pickOfflinePackageFile: () => backend().PickOfflinePackageFile(),
   pickOutputDirectory: () => backend().PickOutputDirectory(),
+  fetchCodexVersions: () => backend().FetchCodexVersions(),
+  downloadCodexVersion: (url: string, filename: string) => backend().DownloadCodexVersion(url, filename),
   downloadAndOpenCodexInstaller: () => backend().DownloadAndOpenCodexInstaller(),
+  installCodexViaOfficialSource: () => backend().InstallCodexViaOfficialSource(),
   openOfficialDownload: () => backend().OpenOfficialDownload(),
   stopCodex: () => backend().StopCodex(),
+  restartCodex: () => backend().RestartCodex(),
   syncChatModelsNow: () => backend().SyncChatModelsNow(),
   applyLockAndActivate: (path: string) => backend().ApplyLockAndActivate(path),
   repairUserMCP: () => backend().RepairUserMCP(),

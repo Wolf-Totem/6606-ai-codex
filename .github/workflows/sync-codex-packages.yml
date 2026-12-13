@@ -1,0 +1,184 @@
+name: Sync Latest Official Codex Packages
+
+on:
+  schedule:
+    # 每天北京时间凌晨 04:00 自动拉取官方最新 Codex 安装包并更新版本清单
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+    inputs:
+      windows_msix_url:
+        description: "可选：手动指定 Windows 官方原版 .msix 下载链接（留空则自动通过微软商店源解析）"
+        required: false
+        default: ""
+      windows_version:
+        description: "可选：手动指定 Windows 版本号（如 26.1207.868.0）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  sync-official-packages:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download latest official macOS Codex DMGs & build manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WIN_URL_INPUT: ${{ github.event.inputs.windows_msix_url }}
+          WIN_VER_INPUT: ${{ github.event.inputs.windows_version }}
+          R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p pkg-out
+
+          # 1. 拉取之前已发布的 codex-manifest.json（保留历史版本供用户按版本选择安装）
+          gh release download codex-packages -p codex-manifest.json -D pkg-out 2>/dev/null || echo '{"updated_at":"","packages":[]}' > pkg-out/codex-manifest.json
+
+          # 2. 从 OpenAI 官方直链拉取最新 macOS Apple Silicon 与 Intel 版 Codex.dmg
+          curl -fSL "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg" -o pkg-out/Codex-arm64.dmg
+          curl -fSL "https://persistent.oaistatic.com/codex-app-prod/Codex-latest-x64.dmg" -o pkg-out/Codex-amd64.dmg
+
+          get_dmg_version() {
+            local dmg="$1"
+            local mnt
+            mnt="$(mktemp -d)"
+            hdiutil attach "$dmg" -nobrowse -quiet -mountpoint "$mnt"
+            local ver=""
+            for app in "$mnt"/*.app; do
+              if [ -f "$app/Contents/Info.plist" ]; then
+                ver="$(defaults read "$app/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || true)"
+                break
+              fi
+            done
+            hdiutil detach "$mnt" -quiet || true
+            rmdir "$mnt" 2>/dev/null || true
+            echo "${ver:-latest}"
+          }
+
+          ARM_VER="$(get_dmg_version pkg-out/Codex-arm64.dmg)"
+          X64_VER="$(get_dmg_version pkg-out/Codex-amd64.dmg)"
+          ARM_FILE="Codex-${ARM_VER}-macos-arm64.dmg"
+          X64_FILE="Codex-${X64_VER}-macos-amd64.dmg"
+          cp pkg-out/Codex-arm64.dmg "pkg-out/${ARM_FILE}"
+          cp pkg-out/Codex-amd64.dmg "pkg-out/${X64_FILE}"
+
+          # 3. 如提供了 Windows 官方原版 .msix 地址，一并拉取并入库
+          WIN_FILE=""
+          if [ -n "${WIN_URL_INPUT}" ]; then
+            WIN_VER="${WIN_VER_INPUT:-latest}"
+            WIN_FILE="Codex-${WIN_VER}-windows-x64.msix"
+            curl -fSL "${WIN_URL_INPUT}" -o "pkg-out/${WIN_FILE}"
+          fi
+
+          # 4. 更新 codex-manifest.json（保留历史版本，并标记最新版）
+          python3 - <<'PY'
+          import hashlib, json, os, time
+
+          out_dir = "pkg-out"
+          manifest_path = os.path.join(out_dir, "codex-manifest.json")
+          try:
+              data = json.load(open(manifest_path, "r", encoding="utf-8"))
+          except Exception:
+              data = {"packages": []}
+
+          base_url = os.environ.get("R2_PUBLIC_URL", "").rstrip("/")
+          if base_url:
+              url_prefix = base_url + "/codex"
+              source_tag = "6606 高速镜像"
+          else:
+              repo = os.environ["GITHUB_REPOSITORY"]
+              url_prefix = f"https://github.com/{repo}/releases/download/codex-packages"
+              source_tag = "GitHub 官方镜像"
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          existing = data.get("packages", [])
+          now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+
+          def upsert(version, platform, arch, filename, notes):
+              fp = os.path.join(out_dir, filename)
+              if not os.path.exists(fp):
+                  return
+              size_mb = round(os.path.getsize(fp) / (1024 * 1024), 1)
+              digest = sha256_file(fp)
+              for it in existing:
+                  if it.get("platform") == platform and it.get("arch") == arch:
+                      it["is_latest"] = False
+              filtered = [it for it in existing if not (it.get("platform") == platform and it.get("arch") == arch and it.get("version") == version)]
+              filtered.insert(0, {
+                  "version": version,
+                  "platform": platform,
+                  "arch": arch,
+                  "filename": filename,
+                  "url": f"{url_prefix}/{filename}",
+                  "sha256": digest,
+                  "size_mb": size_mb,
+                  "released_at": now,
+                  "notes": notes,
+                  "is_latest": True,
+                  "source_tag": source_tag,
+              })
+              # 每个平台最多保留最近 5 个历史版本，避免仓库体积膨胀
+              kept, counts = [], {}
+              for it in filtered:
+                  k = (it.get("platform"), it.get("arch"))
+                  counts[k] = counts.get(k, 0) + 1
+                  if counts[k] <= 5:
+                      kept.append(it)
+              existing[:] = kept
+
+          for fn in os.listdir(out_dir):
+              if fn.endswith("-macos-arm64.dmg"):
+                  ver = fn.removeprefix("Codex-").removesuffix("-macos-arm64.dmg")
+                  upsert(ver, "darwin", "arm64", fn, "Apple Silicon (M1/M2/M3/M4) 官方原版安装包")
+              elif fn.endswith("-macos-amd64.dmg"):
+                  ver = fn.removeprefix("Codex-").removesuffix("-macos-amd64.dmg")
+                  upsert(ver, "darwin", "amd64", fn, "Intel Mac 官方原版安装包")
+              elif fn.endswith("-windows-x64.msix"):
+                  ver = fn.removeprefix("Codex-").removesuffix("-windows-x64.msix")
+                  upsert(ver, "windows", "amd64", fn, "Windows x64 官方原版离线安装包")
+
+          data["updated_at"] = now
+          data["packages"] = existing
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          print("Updated manifest with", len(existing), "packages")
+          PY
+
+      - name: Upload to Cloudflare R2 (when R2 secrets configured)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          if [ -z "${R2_BUCKET}" ] || [ -z "${AWS_ACCESS_KEY_ID}" ] || [ -z "${R2_ENDPOINT}" ]; then
+            echo "未配置 R2 Secrets，跳过 R2 上传（已同步至 GitHub Release codex-packages）"
+            exit 0
+          fi
+          brew install awscli >/dev/null 2>&1 || true
+          for f in pkg-out/Codex-*.dmg pkg-out/Codex-*.msix pkg-out/codex-manifest.json; do
+            [ -f "$f" ] || continue
+            aws s3 cp "$f" "s3://${R2_BUCKET}/codex/$(basename "$f")" --endpoint-url "${R2_ENDPOINT}"
+          done
+
+      - name: Publish/Update GitHub Release codex-packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view codex-packages >/dev/null 2>&1; then
+            gh release create codex-packages --title "Codex 官方原版安装包自动镜像" --notes "由定时任务自动从 OpenAI 官方拉取并同步的版本库（含 codex-manifest.json）。" --prerelease=false
+          fi
+          gh release upload codex-packages pkg-out/codex-manifest.json --clobber
+          for f in pkg-out/Codex-*.dmg pkg-out/Codex-*.msix; do
+            [ -f "$f" ] || continue
+            gh release upload codex-packages "$f" --clobber
+          done

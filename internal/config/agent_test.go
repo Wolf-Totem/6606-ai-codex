@@ -7,6 +7,9 @@ import (
 
 func TestNormalizeAgentDomainAndBuildProfile(t *testing.T) {
 	if _, _, err := NormalizeAgentDomain("https://your-agent-domain.com"); err == nil {
+		t.Fatalf("expected legacy placeholder domain to be rejected")
+	}
+	if _, _, err := NormalizeAgentDomain("https://your-site-domain.com"); err == nil {
 		t.Fatalf("expected placeholder domain to be rejected")
 	}
 
@@ -18,7 +21,7 @@ func TestNormalizeAgentDomainAndBuildProfile(t *testing.T) {
 		t.Fatalf("got siteURL=%q host=%q", siteURL, host)
 	}
 
-	prof, err := BuildAgentProfile("ai.partner-demo.com", "agent.json", "")
+	prof, err := BuildAgentProfile("ai.partner-demo.com", "site.json", "")
 	if err != nil {
 		t.Fatalf("BuildAgentProfile failed: %v", err)
 	}

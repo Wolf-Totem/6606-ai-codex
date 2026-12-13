@@ -14,7 +14,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 )
 
-// buildEdition 通过编译参数 -ldflags "-X main.buildEdition=agent" 切换为主站版（main）或代理商版（agent）。
+// buildEdition 通过编译参数 -ldflags "-X main.buildEdition=agent" 切换为主站版（main）或 Codex 启动器版（agent）。
 var buildEdition = "main"
 
 //go:embed all:frontend/dist
@@ -37,27 +37,36 @@ func main() {
 		os.Exit(0)
 	}
 
+	autoStarted := false
+	for _, arg := range os.Args[1:] {
+		if arg == "--autostart" {
+			autoStarted = true
+			break
+		}
+	}
+
 	edition := config.EditionMain
-	windowTitle := "6606 Codex 专属管家"
+	windowTitle := "6606 Codex 管家"
 	aboutMsg := "6606.ai 官方原版 Codex 安装、模型自动同步与内置生图生视频助手"
 	if buildEdition == string(config.EditionAgent) {
 		edition = config.EditionAgent
-		windowTitle = "Codex 专属管家"
-		aboutMsg = "Codex 官方原版安装、模型自动同步与内置生图生视频助手（代理商专版）"
+		windowTitle = "Codex 启动器"
+		aboutMsg = "Codex 启动器：官方原版安装、模型自动同步与内置生图生视频助手"
 	}
 
-	app := NewApp(edition)
+	app := NewApp(edition, autoStarted)
 	err := wails.Run(&options.App{
 		Title:     windowTitle,
-		Width:     1080,
-		Height:    760,
-		MinWidth:  920,
+		Width:     1100,
+		Height:    770,
+		MinWidth:  940,
 		MinHeight: 660,
 		AssetServer: &assetserver.Options{
 			Assets: frontendAssets,
 		},
 		BackgroundColour: &options.RGBA{R: 246, G: 248, B: 252, A: 1},
 		OnStartup:        app.startup,
+		OnBeforeClose:    app.beforeClose,
 		Bind: []interface{}{
 			app,
 		},
@@ -75,7 +84,7 @@ func main() {
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "启动桌面管家失败: %v\n", err)
+		fmt.Fprintf(os.Stderr, "启动桌面程序失败: %v\n", err)
 		os.Exit(1)
 	}
 }

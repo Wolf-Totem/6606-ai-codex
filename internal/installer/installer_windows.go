@@ -142,8 +142,66 @@ func OpenStoreInstall(ctx context.Context) error {
 }
 
 func StopRunningCodex(ctx context.Context) error {
-	_ = hiddenPowerShell(ctx, `Get-Process -Name codex,Codex -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue`).Run()
+	// 阶段 1：先向 Codex.exe 主窗口发送正常关闭信号（避免直接强杀触发 Electron/Windows 重启保护导致“越关越重启”）
+	gracefulScript := `
+$procs = Get-CimInstance Win32_Process | Where-Object {
+  $_.Name -ieq 'Codex.exe' -and ($_.ExecutablePath -match 'OpenAI\.Codex' -or $_.ExecutablePath -match 'WindowsApps')
+}
+foreach ($p in $procs) {
+  try {
+    $gp = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+    if ($gp -and $gp.MainWindowHandle -ne 0) { $null = $gp.CloseMainWindow() }
+  } catch {}
+}
+Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList '/IM','Codex.exe' -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+`
+	_ = hiddenPowerShell(ctx, gracefulScript).Run()
+
+	// 等待最多 2.5 秒让 Electron 正常退场并顺带关闭子进程
+	waitScript := `
+for ($i = 0; $i -lt 10; $i++) {
+  $alive = @(Get-CimInstance Win32_Process | Where-Object {
+    ($_.Name -ieq 'Codex.exe' -or $_.Name -ieq 'codex.exe') -and
+    ($_.ExecutablePath -match 'OpenAI\.Codex' -or $_.ExecutablePath -match 'WindowsApps' -or $_.Name -ieq 'codex.exe')
+  })
+  if ($alive.Count -eq 0) { exit 0 }
+  Start-Sleep -Milliseconds 250
+}
+# 阶段 2：若仍有残留进程（如后台托盘/沙箱守护），先按父进程树杀 Codex.exe，再清理 codex.exe 与辅助进程
+foreach ($img in @('Codex.exe', 'codex.exe', 'codex-windows-sandbox-server.exe', 'codex-code-mode-host.exe', 'codex-command-runner.exe')) {
+  Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList '/F','/T','/IM',$img -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+}
+for ($i = 0; $i -lt 12; $i++) {
+  $alive = @(Get-Process -Name Codex,codex -ErrorAction SilentlyContinue)
+  if ($alive.Count -eq 0) { exit 0 }
+  foreach ($p in $alive) {
+    Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList '/F','/T','/PID',"$($p.Id)" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+  }
+  Start-Sleep -Milliseconds 250
+}
+`
+	_ = hiddenPowerShell(ctx, waitScript).Run()
 	return nil
+}
+
+// InstallOrUpdateViaWinget 通过 Windows 内置 winget 直接从微软商店安装或升级官方最新 Codex（无需第三方离线包）。
+func InstallOrUpdateViaWinget(ctx context.Context) (string, error) {
+	wingetPath, err := exec.LookPath("winget.exe")
+	if err != nil {
+		return "", errors.New("当前电脑未检测到 winget 工具，请使用「打开微软商店安装」或下载离线安装包安装")
+	}
+	cmd := exec.CommandContext(ctx, wingetPath, "install", "--id", winStoreProductID, "--source", "msstore", "--accept-package-agreements", "--accept-source-agreements")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		txt := strings.TrimSpace(string(out))
+		if strings.Contains(strings.ToLower(txt), "already installed") || strings.Contains(txt, "已安装") {
+			return "官方原版 Codex 已是最新版本。", nil
+		}
+		return "", fmt.Errorf("通过微软商店 winget 安装/更新失败，可改点「官方商店」手动点安装。详情: %s", txt)
+	}
+	after := Detect(ctx)
+	return fmt.Sprintf("已通过微软商店安装/更新官方原版 Codex（当前版本 %s）。", after.Version), nil
 }
 
 func LaunchOfficialCodex(ctx context.Context) error {
