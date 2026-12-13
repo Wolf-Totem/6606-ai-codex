@@ -151,3 +151,12 @@ func LaunchOfficialCodex(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, "explorer.exe", `shell:AppsFolder\`+winPackageFamilyName+`!App`)
 	return cmd.Start()
 }
+
+// LaunchInstallerFile 自动打开下载好的官方 .msix 离线安装包（弹出微软官方图形安装界面，由用户点击安装）。
+func LaunchInstallerFile(ctx context.Context, pkgPath string) error {
+	if _, err := os.Stat(pkgPath); err != nil {
+		return fmt.Errorf("未找到离线安装包: %s", pkgPath)
+	}
+	cmd := exec.CommandContext(ctx, "explorer.exe", pkgPath)
+	return cmd.Start()
+}

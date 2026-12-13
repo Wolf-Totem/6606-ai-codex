@@ -11,12 +11,16 @@ import (
 )
 
 const (
-	SiteURL         = "https://www.6606.ai"
-	MainAPIBaseURL  = "https://api.6606.ai"
-	CFAPIBaseURL    = "https://cf.6606.ai"
-	ProviderID      = "cwj6606"
-	ProviderDisplay = "创无界 6606"
-	MCPServerName   = "cwj6606_media"
+	SiteURL             = "https://www.6606.ai"
+	DocsURL             = "https://docs.6606.ai"
+	MainAPIBaseURL      = "https://api.6606.ai"
+	CFAPIBaseURL        = "https://cf.6606.ai"
+	ProviderID          = "cwj6606"
+	ProviderDisplay     = "创无界 6606"
+	MCPServerName       = "cwj6606_media"
+	DefaultWinCodexURL  = "https://www.6606.ai/downloads/codex/ChatGPT-x64.msix"
+	DefaultMacArm64URL  = "https://www.6606.ai/downloads/codex/Codex-arm64.dmg"
+	DefaultMacAmd64URL  = "https://www.6606.ai/downloads/codex/Codex-amd64.dmg"
 )
 
 type KeyRole string
@@ -66,8 +70,9 @@ type AppConfig struct {
 	DefaultChatModel     string        `json:"default_chat_model"`
 	DefaultReasoning     string        `json:"default_reasoning"`
 	AutoSyncModels       bool          `json:"auto_sync_models"`
+	GuideDismissed       bool          `json:"guide_dismissed"`
 	RemoteCatalogURL     string        `json:"remote_catalog_url"`      // 预留：未来对接 6606 后台可视化开关接口
-	OfflineDownloadURL   string        `json:"offline_download_url"`    // 可选：无本地离线包时的官方原版包下载地址
+	OfflineDownloadURL   string        `json:"offline_download_url"`    // 服务器存放的官方原版离线包下载地址
 	Chat                 RoleSlot      `json:"chat"`
 	Image                RoleSlot      `json:"image"`
 	Video                RoleSlot      `json:"video"`

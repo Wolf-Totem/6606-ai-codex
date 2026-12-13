@@ -136,3 +136,11 @@ func StopRunningCodex(ctx context.Context) error {
 func LaunchOfficialCodex(ctx context.Context) error {
 	return exec.CommandContext(ctx, "/usr/bin/open", "-a", "Codex").Start()
 }
+
+// LaunchInstallerFile 自动打开下载好的官方 .dmg 离线安装包，交给用户拖入应用程序完成安装。
+func LaunchInstallerFile(ctx context.Context, pkgPath string) error {
+	if _, err := os.Stat(pkgPath); err != nil {
+		return fmt.Errorf("未找到离线安装包: %s", pkgPath)
+	}
+	return exec.CommandContext(ctx, "/usr/bin/open", pkgPath).Start()
+}

@@ -25,4 +25,5 @@ func InstallOfflineIfNeeded(ctx context.Context, explicitPath, downloadURL strin
 
 func OpenStoreInstall(ctx context.Context) error   { return nil }
 func StopRunningCodex(ctx context.Context) error   { return nil }
-func LaunchOfficialCodex(ctx context.Context) error { return nil }
+func LaunchOfficialCodex(ctx context.Context) error          { return nil }
+func LaunchInstallerFile(ctx context.Context, _ string) error { return nil }

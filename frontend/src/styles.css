@@ -35,24 +35,24 @@ body {
 
 .layout {
   display: grid;
-  grid-template-columns: 224px 1fr;
+  grid-template-columns: 244px 1fr;
   min-height: 100vh;
 }
 
 .sidebar {
   background: #0f172a;
   color: #e2e8f0;
-  padding: 22px 14px;
+  padding: 20px 14px 14px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .brand {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 6px 10px 18px;
+  padding: 4px 8px 16px;
   border-bottom: 1px solid rgba(148, 163, 184, 0.16);
   margin-bottom: 8px;
 }
@@ -82,6 +82,19 @@ body {
   color: #94a3b8;
 }
 
+.root-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+  font-size: 11px;
+  font-weight: 700;
+}
+
 .nav-btn {
   display: flex;
   align-items: center;
@@ -90,10 +103,10 @@ body {
   border: none;
   background: transparent;
   color: #cbd5e1;
-  padding: 11px 12px;
+  padding: 10px 12px;
   border-radius: 10px;
   cursor: pointer;
-  font-size: 14px;
+  font-size: 13.5px;
   text-align: left;
   transition: all 0.15s ease;
 }
@@ -110,11 +123,64 @@ body {
   box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35);
 }
 
-.sidebar-footer {
+.sidebar-shortcuts {
   margin-top: auto;
-  padding: 12px 10px 4px;
+  padding-top: 12px;
   border-top: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.shortcut-heading {
+  font-size: 11px;
+  font-weight: 700;
+  color: #94a3b8;
+  padding: 0 8px 6px;
+  letter-spacing: 0.4px;
+}
+
+.shortcut-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  border: none;
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  padding: 7px 9px;
+  border-radius: 8px;
+  margin-bottom: 5px;
+  cursor: pointer;
   font-size: 12px;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+
+.shortcut-item:hover {
+  background: rgba(255, 255, 255, 0.11);
+  color: #fff;
+}
+
+.shortcut-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shortcut-tag {
+  font-size: 10.5px;
+  color: #93c5fd;
+  flex-shrink: 0;
+}
+
+.sidebar-footer {
+  padding: 10px 8px 2px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+  margin-top: 8px;
+  font-size: 11.5px;
   color: #94a3b8;
 }
 
@@ -173,6 +239,30 @@ body {
   color: #92400e;
 }
 
+.download-box {
+  background: linear-gradient(135deg, #eff6ff, #f0fdfa);
+  border: 1px solid #93c5fd;
+  border-radius: 12px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+}
+
+.progress-track {
+  width: 100%;
+  height: 9px;
+  border-radius: 999px;
+  background: #dbeafe;
+  overflow: hidden;
+  margin: 8px 0 6px;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2563eb, #06b6d4);
+  transition: width 0.2s ease;
+}
+
 .grid-3 {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -193,6 +283,11 @@ body {
   padding: 18px 20px;
   box-shadow: var(--shadow);
   margin-bottom: 16px;
+}
+
+.card-root {
+  border: 1.5px solid #fcd34d;
+  background: #fffdf5;
 }
 
 .card-title {
@@ -371,22 +466,77 @@ body {
   color: var(--subtle);
 }
 
-.guide-box {
-  background: var(--primary-soft);
+.guide-banner {
+  background: linear-gradient(135deg, #eff6ff, #f8fafc);
   border: 1px solid #bfdbfe;
-  border-radius: 12px;
-  padding: 14px 16px;
+  border-radius: 14px;
+  padding: 16px 18px;
   color: #1e3a8a;
+  margin-bottom: 16px;
+}
+
+.step-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px 18px;
+  margin-bottom: 12px;
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  box-shadow: var(--shadow);
+}
+
+.step-card.done {
+  border-color: #a7f3d0;
+  background: #fafffd;
+}
+
+.step-num {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  font-size: 14px;
+  flex-shrink: 0;
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.step-card.done .step-num {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.step-body {
+  flex: 1;
+}
+
+.step-title {
+  font-size: 15px;
+  font-weight: 700;
+  margin-bottom: 5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.step-desc {
   font-size: 13px;
+  color: var(--muted);
+  margin: 0 0 10px;
 }
 
-.guide-box ol,
-.guide-box ul {
-  margin: 6px 0 0;
+.step-detail-list {
+  margin: 0 0 12px;
   padding-left: 18px;
+  font-size: 12.5px;
+  color: #334155;
 }
 
-.guide-box li {
+.step-detail-list li {
   margin-bottom: 4px;
 }
 

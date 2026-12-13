@@ -29,6 +29,7 @@ export interface AppConfig {
   default_chat_model: string;
   default_reasoning: string;
   auto_sync_models: boolean;
+  guide_dismissed: boolean;
   remote_catalog_url: string;
   offline_download_url: string;
   chat: RoleSlot;
@@ -66,12 +67,31 @@ export interface LockStatus {
   catalog_path: string;
 }
 
+export interface DownloadProgress {
+  status: "downloading" | "launching" | "done" | "error";
+  percent: number;
+  downloaded_mb: number;
+  total_mb: number;
+  speed_mb: number;
+  file_path: string;
+  message: string;
+}
+
 export interface DashboardState {
   config: AppConfig;
   codex: CodexStatus;
   lock: LockStatus;
+  setup_ready: boolean;
   logged_in: boolean;
+  is_root: boolean;
+  user_role: number;
   platform: string;
+  default_urls: {
+    site: string;
+    docs: string;
+    api_main: string;
+    api_cf: string;
+  };
 }
 
 export interface ActionResult {
@@ -87,6 +107,7 @@ export interface LoginResult {
     id: number;
     username: string;
     display_name: string;
+    role: number;
     group: string;
   };
 }
@@ -103,28 +124,36 @@ export interface GroupItem {
 
 declare global {
   interface Window {
+    runtime?: {
+      EventsOn(eventName: string, callback: (...data: any[]) => void): () => void;
+    };
     go?: {
       main?: {
         App?: {
           GetDashboard(): Promise<DashboardState>;
           Login6606(username: string, password: string): Promise<LoginResult>;
           Verify2FA6606(code: string): Promise<LoginResult>;
+          Logout6606(): Promise<ActionResult>;
           FetchGroups6606(): Promise<GroupItem[]>;
           AutoBindGroupKey(role: string, groupName: string): Promise<ActionResult>;
           SaveManualKey(role: string, rawKey: string, groupLabel: string): Promise<ActionResult>;
           ClearRoleKey(role: string): Promise<ActionResult>;
           SetRoute(route: string): Promise<ActionResult>;
+          SetGuideDismissed(dismissed: boolean): Promise<ActionResult>;
+          OpenExternalURL(rawURL: string): Promise<void>;
           SaveMediaPreferences(media: MediaSettings): Promise<ActionResult>;
-          SaveAdvancedSettings(
+          SaveBasicSettings(
             defaultChatModel: string,
             defaultReasoning: string,
-            autoSync: boolean,
+            autoSync: boolean
+          ): Promise<ActionResult>;
+          SaveRootSettings(
             remoteCatalogURL: string,
             offlineDownloadURL: string
           ): Promise<ActionResult>;
           PickOfflinePackageFile(): Promise<string>;
           PickOutputDirectory(): Promise<string>;
-          InstallOfficialCodex(explicitPath: string): Promise<ActionResult>;
+          DownloadAndOpenCodexInstaller(): Promise<ActionResult>;
           OpenOfficialDownload(): Promise<void>;
           StopCodex(): Promise<ActionResult>;
           SyncChatModelsNow(): Promise<ActionResult>;
@@ -150,29 +179,22 @@ export const api = {
   getDashboard: () => backend().GetDashboard(),
   login6606: (u: string, p: string) => backend().Login6606(u, p),
   verify2FA6606: (code: string) => backend().Verify2FA6606(code),
+  logout6606: () => backend().Logout6606(),
   fetchGroups6606: () => backend().FetchGroups6606(),
   autoBindGroupKey: (role: string, groupName: string) => backend().AutoBindGroupKey(role, groupName),
   saveManualKey: (role: string, rawKey: string, label: string) => backend().SaveManualKey(role, rawKey, label),
   clearRoleKey: (role: string) => backend().ClearRoleKey(role),
   setRoute: (route: string) => backend().SetRoute(route),
+  setGuideDismissed: (dismissed: boolean) => backend().SetGuideDismissed(dismissed),
+  openExternalURL: (url: string) => backend().OpenExternalURL(url),
   saveMediaPreferences: (media: MediaSettings) => backend().SaveMediaPreferences(media),
-  saveAdvancedSettings: (
-    defaultChatModel: string,
-    defaultReasoning: string,
-    autoSync: boolean,
-    remoteCatalogURL: string,
-    offlineDownloadURL: string
-  ) =>
-    backend().SaveAdvancedSettings(
-      defaultChatModel,
-      defaultReasoning,
-      autoSync,
-      remoteCatalogURL,
-      offlineDownloadURL
-    ),
+  saveBasicSettings: (defaultChatModel: string, defaultReasoning: string, autoSync: boolean) =>
+    backend().SaveBasicSettings(defaultChatModel, defaultReasoning, autoSync),
+  saveRootSettings: (remoteCatalogURL: string, offlineDownloadURL: string) =>
+    backend().SaveRootSettings(remoteCatalogURL, offlineDownloadURL),
   pickOfflinePackageFile: () => backend().PickOfflinePackageFile(),
   pickOutputDirectory: () => backend().PickOutputDirectory(),
-  installOfficialCodex: (path: string) => backend().InstallOfficialCodex(path),
+  downloadAndOpenCodexInstaller: () => backend().DownloadAndOpenCodexInstaller(),
   openOfficialDownload: () => backend().OpenOfficialDownload(),
   stopCodex: () => backend().StopCodex(),
   syncChatModelsNow: () => backend().SyncChatModelsNow(),
@@ -180,4 +202,10 @@ export const api = {
   repairUserMCP: () => backend().RepairUserMCP(),
   unlockSystemPolicy: () => backend().UnlockSystemPolicy(),
   launchCodex: () => backend().LaunchCodex(),
+  onDownloadProgress: (cb: (p: DownloadProgress) => void) => {
+    if (window.runtime?.EventsOn) {
+      return window.runtime.EventsOn("codex:download-progress", cb);
+    }
+    return () => {};
+  },
 };
