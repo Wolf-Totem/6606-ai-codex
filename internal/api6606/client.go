@@ -25,6 +25,17 @@ type UserInfo struct {
 	Role        int    `json:"role"`
 	Status      int    `json:"status"`
 	Group       string `json:"group"`
+	IsAgent     bool   `json:"is_agent"`
+	AgentSiteID int    `json:"agent_site_id"`
+}
+
+type SiteStatusInfo struct {
+	SystemName    string                  `json:"system_name"`
+	Logo          string                  `json:"logo"`
+	ServerAddress string                  `json:"server_address"`
+	DocsLink      string                  `json:"docs_link"`
+	IsAgentSite   bool                    `json:"is_agent_site"`
+	Routes        []config.APIRouteOption `json:"routes"`
 }
 
 type LoginResult struct {
@@ -60,14 +71,122 @@ type Client struct {
 }
 
 func NewClient() *Client {
+	return NewClientForSite(config.GetActiveProfile().SiteURL)
+}
+
+func NewClientForSite(siteURL string) *Client {
 	jar, _ := cookiejar.New(nil)
+	s := strings.TrimRight(strings.TrimSpace(siteURL), "/")
+	if s == "" {
+		s = config.SiteURL
+	}
 	return &Client{
-		SiteURL: config.SiteURL,
+		SiteURL: s,
 		HTTP: &http.Client{
 			Jar:     jar,
 			Timeout: 25 * time.Second,
 		},
 	}
+}
+
+// FetchSiteStatus 从任意 6606 主站或代理商分站的 /api/status 自动发现品牌名、Logo、文档和 API 线路。
+func FetchSiteStatus(ctx context.Context, siteURL string) (*SiteStatusInfo, error) {
+	base := strings.TrimRight(strings.TrimSpace(siteURL), "/")
+	if base == "" {
+		return nil, errors.New("站点域名不能为空")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/status", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "CodexManager/1.0")
+	req.Header.Set("Accept", "application/json")
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("无法连接站点 %s 获取配置: %w", base, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("站点 %s 返回异常（HTTP %d）", base, resp.StatusCode)
+	}
+	var parsed struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Data    struct {
+			SystemName    string `json:"system_name"`
+			Logo          string `json:"logo"`
+			ServerAddress string `json:"server_address"`
+			DocsLink      string `json:"docs_link"`
+			IsAgentSite   bool   `json:"is_agent_site"`
+			APIInfo       []struct {
+				ID          int    `json:"id"`
+				Route       string `json:"route"`
+				URL         string `json:"url"`
+				Description string `json:"description"`
+			} `json:"api_info"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("解析站点 %s 配置失败", base)
+	}
+	if !parsed.Success {
+		if parsed.Message != "" {
+			return nil, errors.New(parsed.Message)
+		}
+		return nil, fmt.Errorf("站点 %s 暂不可用", base)
+	}
+
+	info := &SiteStatusInfo{
+		SystemName:    strings.TrimSpace(parsed.Data.SystemName),
+		Logo:          strings.TrimSpace(parsed.Data.Logo),
+		ServerAddress: strings.TrimRight(strings.TrimSpace(parsed.Data.ServerAddress), "/"),
+		DocsLink:      strings.TrimSpace(parsed.Data.DocsLink),
+		IsAgentSite:   parsed.Data.IsAgentSite,
+	}
+	// Logo 若为相对路径，自动补齐站点域名
+	if strings.HasPrefix(info.Logo, "/") {
+		info.Logo = base + info.Logo
+	}
+	if strings.HasPrefix(info.DocsLink, "/") {
+		info.DocsLink = base + info.DocsLink
+	}
+
+	seen := make(map[string]struct{})
+	addRoute := func(id, name, rawURL, desc string) {
+		u := strings.TrimRight(strings.TrimSpace(rawURL), "/")
+		if u == "" || (!strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://")) {
+			return
+		}
+		low := strings.ToLower(u)
+		if _, ok := seen[low]; ok {
+			return
+		}
+		seen[low] = struct{}{}
+		if strings.TrimSpace(name) == "" {
+			name = "专属 API 线路"
+		}
+		info.Routes = append(info.Routes, config.APIRouteOption{
+			ID:          id,
+			Name:        strings.TrimSpace(name),
+			URL:         u,
+			Description: strings.TrimSpace(desc),
+		})
+	}
+
+	for idx, r := range parsed.Data.APIInfo {
+		addRoute(fmt.Sprintf("route_%d", idx+1), r.Route, r.URL, r.Description)
+	}
+	if info.ServerAddress != "" {
+		addRoute("server", "专属 API 主线", info.ServerAddress, info.ServerAddress)
+	}
+	// 代理商自身域名也作为备选直连接口（MMT 代理站原生放行 /v1/* 请求）
+	addRoute("site_direct", "分站直连线路", base, base)
+
+	return info, nil
 }
 
 func (c *Client) doJSON(ctx context.Context, method, fullURL string, reqBody any, extraHeaders map[string]string) ([]byte, int, error) {
@@ -414,28 +533,29 @@ func (c *Client) EnsureGroupToken(ctx context.Context, groupName, tokenName stri
 	return full, false, nil
 }
 
-// ListModels 使用某把分组密钥免费调用 /v1/models，既可核验是否是 6606 有效 Key，又能实时拿到该分组的全部可用模型。
+// ListModels 使用某把分组密钥免费调用 /v1/models，既可核验是否是当前站点有效 Key，又能实时拿到该分组的全部可用模型。
 func ListModels(ctx context.Context, apiBaseURL, apiKey string) ([]string, error) {
 	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" {
 		return nil, errors.New("密钥不能为空")
 	}
 	base := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
-	if base != config.MainAPIBaseURL && base != config.CFAPIBaseURL {
-		return nil, errors.New("安全拦截：仅允许连接 6606.ai 官方接口地址")
+	cfg, _ := config.Load()
+	if !cfg.IsAllowedAPIURL(base) {
+		return nil, errors.New("安全拦截：仅允许连接当前站点官方允许的接口地址")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/models", nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("User-Agent", "6606Codex/1.0")
+	req.Header.Set("User-Agent", "CodexManager/1.0")
 	req.Header.Set("Accept", "application/json")
 
 	hc := &http.Client{Timeout: 20 * time.Second}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("连接 6606 接口失败，请检查网络或切换 CF 备选线路: %w", err)
+		return nil, fmt.Errorf("连接接口失败，请检查网络或切换备选线路: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
@@ -443,10 +563,10 @@ func ListModels(ctx context.Context, apiBaseURL, apiKey string) ([]string, error
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, errors.New("密钥验证未通过：该密钥不是有效的 6606 密钥或已被禁用")
+		return nil, errors.New("密钥验证未通过：该密钥不是当前站点的有效密钥或已被禁用")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("6606 接口返回异常（HTTP %d）", resp.StatusCode)
+		return nil, fmt.Errorf("接口返回异常（HTTP %d）", resp.StatusCode)
 	}
 	var parsed struct {
 		Data []struct {

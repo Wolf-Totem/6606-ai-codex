@@ -1,3 +1,23 @@
+export interface APIRouteOption {
+  id: string;
+  name: string;
+  url: string;
+  description: string;
+}
+
+export interface SiteView {
+  edition: "main" | "agent";
+  agent_configured: boolean;
+  agent_config_path: string;
+  agent_init_error: string;
+  brand_name: string;
+  short_badge: string;
+  logo_url: string;
+  site_url: string;
+  docs_url: string;
+  routes: APIRouteOption[];
+}
+
 export interface RoleSlot {
   configured: boolean;
   masked_key: string;
@@ -23,7 +43,12 @@ export interface MediaSettings {
 
 export interface AppConfig {
   version: number;
-  route: "main" | "cf";
+  edition: "main" | "agent";
+  brand_name: string;
+  site_url: string;
+  route: string;
+  active_api_base_url: string;
+  allowed_api_base_urls: string[];
   username: string;
   user_id: number;
   default_chat_model: string;
@@ -78,6 +103,7 @@ export interface DownloadProgress {
 }
 
 export interface DashboardState {
+  site: SiteView;
   config: AppConfig;
   codex: CodexStatus;
   lock: LockStatus;
@@ -86,12 +112,6 @@ export interface DashboardState {
   is_root: boolean;
   user_role: number;
   platform: string;
-  default_urls: {
-    site: string;
-    docs: string;
-    api_main: string;
-    api_cf: string;
-  };
 }
 
 export interface ActionResult {
@@ -109,6 +129,7 @@ export interface LoginResult {
     display_name: string;
     role: number;
     group: string;
+    is_agent?: boolean;
   };
 }
 
@@ -131,6 +152,8 @@ declare global {
       main?: {
         App?: {
           GetDashboard(): Promise<DashboardState>;
+          ConfigureAgentDomain(domain: string): Promise<ActionResult>;
+          ReloadAgentSite(): Promise<ActionResult>;
           Login6606(username: string, password: string): Promise<LoginResult>;
           Verify2FA6606(code: string): Promise<LoginResult>;
           Logout6606(): Promise<ActionResult>;
@@ -170,13 +193,15 @@ declare global {
 function backend() {
   const app = window.go?.main?.App;
   if (!app) {
-    throw new Error("未连接到本地管家服务，请通过 6606 Codex 专属管家程序打开。");
+    throw new Error("未连接到本地管家服务，请通过桌面管家程序打开。");
   }
   return app;
 }
 
 export const api = {
   getDashboard: () => backend().GetDashboard(),
+  configureAgentDomain: (domain: string) => backend().ConfigureAgentDomain(domain),
+  reloadAgentSite: () => backend().ReloadAgentSite(),
   login6606: (u: string, p: string) => backend().Login6606(u, p),
   verify2FA6606: (code: string) => backend().Verify2FA6606(code),
   logout6606: () => backend().Logout6606(),

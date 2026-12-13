@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/6606ai/6606codex/internal/config"
 	"github.com/6606ai/6606codex/internal/lockpolicy"
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -12,6 +13,9 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/mac"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 )
+
+// buildEdition 通过编译参数 -ldflags "-X main.buildEdition=agent" 切换为主站版（main）或代理商版（agent）。
+var buildEdition = "main"
 
 //go:embed all:frontend/dist
 var frontendAssets embed.FS
@@ -33,9 +37,18 @@ func main() {
 		os.Exit(0)
 	}
 
-	app := NewApp()
+	edition := config.EditionMain
+	windowTitle := "6606 Codex 专属管家"
+	aboutMsg := "6606.ai 官方原版 Codex 安装、模型自动同步与内置生图生视频助手"
+	if buildEdition == string(config.EditionAgent) {
+		edition = config.EditionAgent
+		windowTitle = "Codex 专属管家"
+		aboutMsg = "Codex 官方原版安装、模型自动同步与内置生图生视频助手（代理商专版）"
+	}
+
+	app := NewApp(edition)
 	err := wails.Run(&options.App{
-		Title:     "6606 Codex 专属管家",
+		Title:     windowTitle,
 		Width:     1080,
 		Height:    760,
 		MinWidth:  920,
@@ -56,13 +69,13 @@ func main() {
 		Mac: &mac.Options{
 			TitleBar: mac.TitleBarDefault(),
 			About: &mac.AboutInfo{
-				Title:   "6606 Codex 专属管家",
-				Message: "6606.ai 官方原版 Codex 安装、系统级防切走锁定与内置生图生视频助手",
+				Title:   windowTitle,
+				Message: aboutMsg,
 			},
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "启动 6606 Codex 专属管家失败: %v\n", err)
+		fmt.Fprintf(os.Stderr, "启动桌面管家失败: %v\n", err)
 		os.Exit(1)
 	}
 }

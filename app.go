@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 
@@ -21,30 +22,123 @@ import (
 const roleRootUser = 100
 
 type App struct {
-	ctx    context.Context
-	client *api6606.Client
+	ctx            context.Context
+	edition        config.Edition
+	client         *api6606.Client
+	agentInitError string
 }
 
-func NewApp() *App {
+func NewApp(edition config.Edition) *App {
+	if edition == config.EditionAgent {
+		config.SetActiveProfile(config.RuntimeProfile{
+			Edition:      config.EditionAgent,
+			BrandName:    "Codex 专属管家",
+			ShortBadge:   "AI",
+			PolicyMarker: "# CodexAgent-Managed-Policy",
+		})
+	} else {
+		config.SetActiveProfile(config.MainProfile())
+	}
 	return &App{
-		client: api6606.NewClient(),
+		edition: edition,
+		client:  api6606.NewClient(),
 	}
 }
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	if a.edition == config.EditionAgent {
+		a.loadAndSyncAgentProfile(ctx)
+	}
+}
+
+func (a *App) loadAndSyncAgentProfile(ctx context.Context) {
+	fileCfg, cfgPath, err := config.LoadAgentConfigFile()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			a.agentInitError = "尚未在程序同目录找到 agent.json，请填写代理商域名并保存（只需填一行域名，其余全自动）。"
+		} else {
+			a.agentInitError = err.Error()
+		}
+		config.SetActiveProfile(config.RuntimeProfile{
+			Edition:         config.EditionAgent,
+			AgentConfigPath: cfgPath,
+			AgentConfigured: false,
+			BrandName:       "Codex 专属管家",
+			ShortBadge:      "AI",
+			PolicyMarker:    "# CodexAgent-Managed-Policy",
+		})
+		return
+	}
+
+	prof, err := config.BuildAgentProfile(fileCfg.Domain, cfgPath, fileCfg.OfflineDownloadURL)
+	if err != nil {
+		a.agentInitError = err.Error()
+		config.SetActiveProfile(prof)
+		return
+	}
+
+	a.applyAgentDiscovery(ctx, prof)
+}
+
+func (a *App) applyAgentDiscovery(ctx context.Context, prof config.RuntimeProfile) {
+	// 自动请求 https://<代理商域名>/api/status 拉取品牌名、Logo、文档和 API 线路
+	statusInfo, err := api6606.FetchSiteStatus(ctx, prof.SiteURL)
+	if err == nil && statusInfo != nil {
+		if statusInfo.SystemName != "" {
+			prof.BrandName = statusInfo.SystemName
+		}
+		if statusInfo.Logo != "" {
+			prof.LogoURL = statusInfo.Logo
+		}
+		if statusInfo.DocsLink != "" {
+			prof.DocsURL = statusInfo.DocsLink
+		}
+		if len(statusInfo.Routes) > 0 {
+			prof.Routes = statusInfo.Routes
+		}
+		a.agentInitError = ""
+	} else if err != nil {
+		// 即使暂时断网，仍保留域名生成的兜底配置，并提示用户可稍后刷新站点信息
+		a.agentInitError = "已读取代理商域名，但自动拉取站点信息失败（可检查网络后点「刷新状态」）：" + err.Error()
+	}
+
+	config.SetActiveProfile(prof)
+	a.client = api6606.NewClientForSite(prof.SiteURL)
+
+	// 同步保存当前站点允许的 API 线路，确保 cwj-media-mcp 与 cwj-auth 能直接读取
+	cfg, _ := config.Load()
+	cfg.Normalize()
+	_ = config.Save(cfg)
+
+	if a.ctx != nil && prof.BrandName != "" {
+		wailsRuntime.WindowSetTitle(a.ctx, prof.BrandName+" Codex 管家")
+	}
+}
+
+type SiteView struct {
+	Edition         string                  `json:"edition"` // "main" | "agent"
+	AgentConfigured bool                    `json:"agent_configured"`
+	AgentConfigPath string                  `json:"agent_config_path"`
+	AgentInitError  string                  `json:"agent_init_error"`
+	BrandName       string                  `json:"brand_name"`
+	ShortBadge      string                  `json:"short_badge"`
+	LogoURL         string                  `json:"logo_url"`
+	SiteURL         string                  `json:"site_url"`
+	DocsURL         string                  `json:"docs_url"`
+	Routes          []config.APIRouteOption `json:"routes"`
 }
 
 type DashboardState struct {
-	Config      *config.AppConfig     `json:"config"`
-	Codex       installer.CodexStatus `json:"codex"`
-	Lock        lockpolicy.LockStatus `json:"lock"`
-	SetupReady  bool                  `json:"setup_ready"` // 面向普通用户的简化“6606 接入就绪”状态
-	LoggedIn    bool                  `json:"logged_in"`
-	IsRoot      bool                  `json:"is_root"` // 仅通过本次 6606 Root 账号实时登录授予，绝不信任本地配置
-	UserRole    int                   `json:"user_role"`
-	Platform    string                `json:"platform"`
-	DefaultURLs map[string]string     `json:"default_urls"`
+	Site       SiteView              `json:"site"`
+	Config     *config.AppConfig     `json:"config"`
+	Codex      installer.CodexStatus `json:"codex"`
+	Lock       lockpolicy.LockStatus `json:"lock"`
+	SetupReady bool                  `json:"setup_ready"`
+	LoggedIn   bool                  `json:"logged_in"`
+	IsRoot     bool                  `json:"is_root"` // 主站版仅 Root（role>=100），代理商版允许代理商站长（is_agent）或 Root
+	UserRole   int                   `json:"user_role"`
+	Platform   string                `json:"platform"`
 }
 
 type ActionResult struct {
@@ -53,17 +147,27 @@ type ActionResult struct {
 	Dashboard DashboardState `json:"dashboard"`
 }
 
-func (a *App) isRoot() bool {
-	return a.client != nil && a.client.User != nil && a.client.User.Role >= roleRootUser
+func (a *App) isAdminPrivileged() bool {
+	if a.client == nil || a.client.User == nil {
+		return false
+	}
+	if a.client.User.Role >= roleRootUser {
+		return true
+	}
+	if a.edition == config.EditionAgent && a.client.User.IsAgent {
+		return true
+	}
+	return false
 }
 
 func (a *App) GetDashboard() DashboardState {
+	prof := config.GetActiveProfile()
 	cfg, _ := config.Load()
 	syncRolePresence(cfg)
 	ctx := a.bgCtx()
 	codexSt := installer.Detect(ctx)
 	lockSt := lockpolicy.InspectStatus()
-	root := a.isRoot()
+	admin := a.isAdminPrivileged()
 	loggedIn := a.client != nil && a.client.User != nil && a.client.User.ID > 0
 	userRole := 0
 	if loggedIn {
@@ -72,10 +176,9 @@ func (a *App) GetDashboard() DashboardState {
 
 	setupReady := lockSt.SystemLocked && lockSt.AuthHelperReady && cfg.Chat.Configured
 
-	// 非 Root 账号严格脱敏：不向普通用户前端暴露系统策略路径、锁死明细、防 CC-Switch 状态与内部接口配置
 	viewCfg := *cfg
 	viewLock := lockSt
-	if !root {
+	if !admin {
 		viewCfg.RemoteCatalogURL = ""
 		viewCfg.OfflineDownloadURL = ""
 		viewLock = lockpolicy.LockStatus{
@@ -86,20 +189,26 @@ func (a *App) GetDashboard() DashboardState {
 	}
 
 	return DashboardState{
+		Site: SiteView{
+			Edition:         string(prof.Edition),
+			AgentConfigured: prof.AgentConfigured,
+			AgentConfigPath: prof.AgentConfigPath,
+			AgentInitError:  a.agentInitError,
+			BrandName:       prof.BrandName,
+			ShortBadge:      prof.ShortBadge,
+			LogoURL:         prof.LogoURL,
+			SiteURL:         prof.SiteURL,
+			DocsURL:         prof.DocsURL,
+			Routes:          prof.Routes,
+		},
 		Config:     &viewCfg,
 		Codex:      codexSt,
 		Lock:       viewLock,
 		SetupReady: setupReady,
 		LoggedIn:   loggedIn,
-		IsRoot:     root,
+		IsRoot:     admin,
 		UserRole:   userRole,
 		Platform:   runtime.GOOS,
-		DefaultURLs: map[string]string{
-			"site":     config.SiteURL,
-			"docs":     config.DocsURL,
-			"api_main": config.MainAPIBaseURL,
-			"api_cf":   config.CFAPIBaseURL,
-		},
 	}
 }
 
@@ -108,6 +217,66 @@ func (a *App) bgCtx() context.Context {
 		return a.ctx
 	}
 	return context.Background()
+}
+
+func (a *App) brand() string {
+	b := config.GetActiveProfile().BrandName
+	if b == "" {
+		return "当前站点"
+	}
+	return b
+}
+
+// ConfigureAgentDomain 供代理商版在尚未填写 agent.json 时快速写入域名并自动拉取全站配置（仅代理商版生效）。
+func (a *App) ConfigureAgentDomain(domain string) (*ActionResult, error) {
+	if a.edition != config.EditionAgent {
+		return nil, errors.New("主站版无需配置代理商域名")
+	}
+	siteURL, _, err := config.NormalizeAgentDomain(domain)
+	if err != nil {
+		return nil, err
+	}
+	_, targetPath := config.FindOrDefaultAgentConfigPath()
+	// 保留可能存在的自定义离线包地址
+	existingOffline := ""
+	if oldCfg, _, rerr := config.LoadAgentConfigFile(); rerr == nil && oldCfg != nil {
+		existingOffline = oldCfg.OfflineDownloadURL
+	}
+	if err := config.SaveAgentConfigFile(targetPath, config.AgentFileConfig{
+		Domain:             siteURL,
+		OfflineDownloadURL: existingOffline,
+	}); err != nil {
+		return nil, fmt.Errorf("保存 agent.json 失败: %w", err)
+	}
+
+	prof, err := config.BuildAgentProfile(siteURL, targetPath, existingOffline)
+	if err != nil {
+		return nil, err
+	}
+	a.applyAgentDiscovery(a.bgCtx(), prof)
+
+	d := a.GetDashboard()
+	msg := fmt.Sprintf("已保存代理商域名并自动同步站点「%s」配置（共识别 %d 条专属线路）！", d.Site.BrandName, len(d.Site.Routes))
+	if a.agentInitError != "" {
+		msg = a.agentInitError
+	}
+	return &ActionResult{
+		Success:   true,
+		Message:   msg,
+		Dashboard: d,
+	}, nil
+}
+
+// ReloadAgentSite 在代理商版下重新读取 agent.json 并刷新 /api/status。
+func (a *App) ReloadAgentSite() *ActionResult {
+	if a.edition == config.EditionAgent {
+		a.loadAndSyncAgentProfile(a.bgCtx())
+	}
+	return &ActionResult{
+		Success:   true,
+		Message:   "已重新同步站点信息与状态。",
+		Dashboard: a.GetDashboard(),
+	}
 }
 
 func syncRolePresence(cfg *config.AppConfig) {
@@ -126,6 +295,9 @@ func syncRolePresence(cfg *config.AppConfig) {
 }
 
 func (a *App) Login6606(username, password string) (*api6606.LoginResult, error) {
+	if a.edition == config.EditionAgent && !config.GetActiveProfile().AgentConfigured {
+		return nil, errors.New("请先在程序同目录的 agent.json 中填写代理商域名")
+	}
 	res, err := a.client.Login(a.bgCtx(), username, password)
 	if err != nil {
 		return nil, err
@@ -152,7 +324,7 @@ func (a *App) Verify2FA6606(code string) (*api6606.LoginResult, error) {
 }
 
 func (a *App) Logout6606() *ActionResult {
-	a.client = api6606.NewClient()
+	a.client = api6606.NewClientForSite(config.GetActiveProfile().SiteURL)
 	return &ActionResult{
 		Success:   true,
 		Message:   "已退出当前登录状态（已保存的加密密钥不受影响）。",
@@ -164,7 +336,6 @@ func (a *App) FetchGroups6606() ([]api6606.GroupItem, error) {
 	return a.client.GetUserGroups(a.bgCtx())
 }
 
-// AutoBindGroupKey 按选定分组自动复用或创建 6606 令牌，并立即按密钥拉取可用模型，加密保存。
 func (a *App) AutoBindGroupKey(roleStr, groupName string) (*ActionResult, error) {
 	role := config.KeyRole(strings.TrimSpace(roleStr))
 	if err := secret.ValidateRole(role); err != nil {
@@ -187,7 +358,6 @@ func (a *App) AutoBindGroupKey(roleStr, groupName string) (*ActionResult, error)
 	return res, nil
 }
 
-// SaveManualKey 手动填入 6606 密钥：先联网调用 /v1/models 核验真伪，再加密保存。
 func (a *App) SaveManualKey(roleStr, rawKey, groupLabel string) (*ActionResult, error) {
 	role := config.KeyRole(strings.TrimSpace(roleStr))
 	if err := secret.ValidateRole(role); err != nil {
@@ -285,22 +455,27 @@ func (a *App) ClearRoleKey(roleStr string) (*ActionResult, error) {
 	}, nil
 }
 
-func (a *App) SetRoute(route string) (*ActionResult, error) {
-	cfg, _ := config.Load()
-	if route != "main" && route != "cf" {
-		return nil, errors.New("仅支持在 6606 国内主线和 CF 加速备选线之间切换")
+func (a *App) SetRoute(routeID string) (*ActionResult, error) {
+	prof := config.GetActiveProfile()
+	var matched *config.APIRouteOption
+	for i := range prof.Routes {
+		if prof.Routes[i].ID == routeID {
+			matched = &prof.Routes[i]
+			break
+		}
 	}
-	cfg.Route = route
+	if matched == nil {
+		return nil, errors.New("仅允许在当前站点官方提供的线路之间切换")
+	}
+	cfg, _ := config.Load()
+	cfg.Route = matched.ID
+	cfg.ActiveAPIBaseURL = matched.URL
 	if err := config.Save(cfg); err != nil {
 		return nil, err
 	}
-	msg := "已切换到 6606 国内直连主线（api.6606.ai），回到首页点一下「一键应用配置并启用」即可生效。"
-	if route == "cf" {
-		msg = "已切换到 6606 CF 全球加速备选线（cf.6606.ai），回到首页点一下「一键应用配置并启用」即可生效。"
-	}
 	return &ActionResult{
 		Success:   true,
-		Message:   msg,
+		Message:   fmt.Sprintf("已切换到「%s」（%s），回到首页点一下「一键应用配置并启用」即可生效。", matched.Name, matched.URL),
 		Dashboard: a.GetDashboard(),
 	}, nil
 }
@@ -319,12 +494,36 @@ func (a *App) SetGuideDismissed(dismissed bool) (*ActionResult, error) {
 
 func (a *App) OpenExternalURL(rawURL string) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Scheme != "https" {
-		return errors.New("仅允许打开合法的 HTTPS 网址")
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return errors.New("仅允许打开合法的网址")
 	}
 	host := strings.ToLower(u.Hostname())
-	if host != "6606.ai" && !strings.HasSuffix(host, ".6606.ai") && host != "openai.com" && !strings.HasSuffix(host, ".openai.com") {
-		return errors.New("仅允许打开 6606.ai 官方相关页面")
+	prof := config.GetActiveProfile()
+	allowed := false
+
+	if host == "openai.com" || strings.HasSuffix(host, ".openai.com") {
+		allowed = true
+	}
+	if prof.Edition == config.EditionMain && (host == "6606.ai" || strings.HasSuffix(host, ".6606.ai")) {
+		allowed = true
+	}
+	for _, candidate := range []string{prof.SiteURL, prof.DocsURL} {
+		if cu, cerr := url.Parse(candidate); cerr == nil && cu.Hostname() != "" {
+			ch := strings.ToLower(cu.Hostname())
+			if host == ch || strings.HasSuffix(host, "."+ch) {
+				allowed = true
+			}
+		}
+	}
+	for _, r := range prof.Routes {
+		if ru, rerr := url.Parse(r.URL); rerr == nil && ru.Hostname() != "" {
+			if host == strings.ToLower(ru.Hostname()) {
+				allowed = true
+			}
+		}
+	}
+	if !allowed {
+		return errors.New("出于安全限制，仅允许打开当前站点相关网址")
 	}
 	if a.ctx != nil {
 		wailsRuntime.BrowserOpenURL(a.ctx, u.String())
@@ -346,7 +545,6 @@ func (a *App) SaveMediaPreferences(media config.MediaSettings) (*ActionResult, e
 	}, nil
 }
 
-// SaveBasicSettings 供所有用户保存基础模型偏好（不含 Root 专属配置）。
 func (a *App) SaveBasicSettings(defaultChatModel, defaultReasoning string, autoSync bool) (*ActionResult, error) {
 	cfg, _ := config.Load()
 	cfg.DefaultChatModel = strings.TrimSpace(defaultChatModel)
@@ -362,10 +560,9 @@ func (a *App) SaveBasicSettings(defaultChatModel, defaultReasoning string, autoS
 	}, nil
 }
 
-// SaveRootSettings 仅 Root 管理员账号登录后允许修改服务器下载地址与后台目录同步接口。
 func (a *App) SaveRootSettings(remoteCatalogURL, offlineDownloadURL string) (*ActionResult, error) {
-	if !a.isRoot() {
-		return nil, errors.New("权限不足：仅 6606 Root 管理员账号可修改此项设置")
+	if !a.isAdminPrivileged() {
+		return nil, errors.New("权限不足：仅管理员账号可修改此项设置")
 	}
 	cfg, _ := config.Load()
 	cfg.RemoteCatalogURL = strings.TrimSpace(remoteCatalogURL)
@@ -375,14 +572,14 @@ func (a *App) SaveRootSettings(remoteCatalogURL, offlineDownloadURL string) (*Ac
 	}
 	return &ActionResult{
 		Success:   true,
-		Message:   "Root 管理员高级配置已保存。",
+		Message:   "管理员高级配置已保存。",
 		Dashboard: a.GetDashboard(),
 	}, nil
 }
 
 func (a *App) PickOfflinePackageFile() (string, error) {
-	if !a.isRoot() {
-		return "", errors.New("权限不足：仅 Root 管理员可手动指定离线包")
+	if !a.isAdminPrivileged() {
+		return "", errors.New("权限不足：仅管理员可手动指定离线包")
 	}
 	if a.ctx == nil {
 		return "", nil
@@ -403,8 +600,6 @@ func (a *App) PickOutputDirectory() (string, error) {
 	})
 }
 
-// DownloadAndOpenCodexInstaller 检查当前目录是否已有离线包；没有则从服务器下载到当前目录（实时推送进度“下载 Codex 中.....”），
-// 下载完成后自动帮用户打开官方安装向导窗口，剩下的由用户直接点击安装。
 func (a *App) DownloadAndOpenCodexInstaller() (*ActionResult, error) {
 	ctx := a.bgCtx()
 	st := installer.Detect(ctx)
@@ -422,7 +617,6 @@ func (a *App) DownloadAndOpenCodexInstaller() (*ActionResult, error) {
 		}
 	}
 
-	// 1. 先检查软件当前目录是否已经附带/下好离线包
 	pkgPath := installer.FindOfflinePackage()
 	if pkgPath == "" {
 		cfg, _ := config.Load()
@@ -446,7 +640,6 @@ func (a *App) DownloadAndOpenCodexInstaller() (*ActionResult, error) {
 		pkgPath = dstPath
 	}
 
-	// 2. 识别到离线包下载完成，自动打开安装程序窗口，剩下的交给用户点击「安装」
 	emitProgress(installer.DownloadProgress{
 		Status:   "launching",
 		Percent:  100,
@@ -491,12 +684,11 @@ func (a *App) StopCodex() (*ActionResult, error) {
 	}, nil
 }
 
-// SyncChatModelsNow 按当前对话分组密钥实时拉取最新模型，并结合官方原版 Codex 内置模板重写本地目录。
 func (a *App) SyncChatModelsNow() (*ActionResult, error) {
 	cfg, _ := config.Load()
 	chatKey, err := secret.Load(config.RoleChat)
 	if err != nil {
-		return nil, errors.New("请先在「账号与分组密钥」里配置 6606 对话分组密钥")
+		return nil, fmt.Errorf("请先在「账号与分组密钥」里配置 %s 对话分组密钥", a.brand())
 	}
 	codexSt := installer.Detect(a.bgCtx())
 	res, err := catalog.BuildCatalog(a.bgCtx(), cfg, chatKey, codexSt.CodexCLIPath)
@@ -525,14 +717,13 @@ func (a *App) SyncChatModelsNow() (*ActionResult, error) {
 	}, nil
 }
 
-// ApplyLockAndActivate 一键应用配置并启用（底层自动写入防 CC-Switch 系统级规则、同步最新模型并启用生图/生视频插件）。
 func (a *App) ApplyLockAndActivate(offlinePkgPath string) (*ActionResult, error) {
 	cfg, _ := config.Load()
 	ctx := a.bgCtx()
 
 	chatKey, err := secret.Load(config.RoleChat)
 	if err != nil {
-		return nil, errors.New("请先去「账号与分组密钥」登录 6606 账号一键创建 0.4X 对话密钥，或手动填入 6606 密钥")
+		return nil, fmt.Errorf("请先去「账号与分组密钥」登录 %s 账号一键创建对话密钥，或手动填入密钥", a.brand())
 	}
 
 	codexSt := installer.Detect(ctx)
@@ -540,21 +731,18 @@ func (a *App) ApplyLockAndActivate(offlinePkgPath string) (*ActionResult, error)
 		return nil, errors.New("检测到 Codex 正在运行，请先点「关闭 Codex」保存工作，然后再点击启用配置")
 	}
 	if !codexSt.Installed {
-		return nil, errors.New("尚未安装 Codex 客户端，请先点击「一键下载并安装 Codex」，在弹出窗口安装完成后再启用配置")
+		return nil, errors.New("尚未安装 Codex 客户端，请先点击「下载并安装 Codex」，在弹出窗口安装完成后再启用配置")
 	}
 
-	// 1. 按对话分组密钥实时拉取最新模型 + 提取本机官方 Codex 最新能力模板
 	catRes, err := catalog.BuildCatalog(ctx, cfg, chatKey, codexSt.CodexCLIPath)
 	if err != nil {
 		return nil, errors.New(secret.SanitizeError(err, chatKey))
 	}
 
-	// 2. 写入系统级规则与组件（底层防 CC-Switch 切走，普通用户界面不暴露内部细节）
 	if err := lockpolicy.PrepareAndApplySystemLock(cfg, catRes.CatalogBytes); err != nil {
 		return nil, err
 	}
 
-	// 3. 安全更新个人配置（保留其他设置并自动备份）并启用生图/视频插件与指南
 	if _, err := lockpolicy.ApplyUserConfig(cfg, catRes.DefaultModel); err != nil {
 		return nil, fmt.Errorf("主配置已完成，但启用内置生图/视频功能失败: %w", err)
 	}
@@ -568,8 +756,8 @@ func (a *App) ApplyLockAndActivate(offlinePkgPath string) (*ActionResult, error)
 	_ = config.Save(cfg)
 
 	msg := fmt.Sprintf("配置已全部生效！已同步 %d 个最新对话模型并启用内置生图/生视频功能，现在点击「启动 Codex」即可开始使用。", len(catRes.ModelSlugs))
-	if a.isRoot() {
-		msg = fmt.Sprintf("【Root】系统级防 CC-Switch 锁定已写入！已同步 %d 个对话模型并注册 cwj6606_media MCP 插件。", len(catRes.ModelSlugs))
+	if a.isAdminPrivileged() {
+		msg = fmt.Sprintf("【管理员】系统级防切走锁定已写入（%s）！已同步 %d 个对话模型并注册多媒体 MCP 插件。", cfg.APIV1URL(), len(catRes.ModelSlugs))
 	}
 	return &ActionResult{
 		Success:   true,
@@ -591,17 +779,16 @@ func (a *App) RepairUserMCP() (*ActionResult, error) {
 	}, nil
 }
 
-// UnlockSystemPolicy 仅 Root 管理员账号登录后允许解除系统级锁定。
 func (a *App) UnlockSystemPolicy() (*ActionResult, error) {
-	if !a.isRoot() {
-		return nil, errors.New("权限不足：仅 6606 Root 管理员账号可执行此操作")
+	if !a.isAdminPrivileged() {
+		return nil, errors.New("权限不足：仅管理员账号可执行此操作")
 	}
 	if err := lockpolicy.RunElevatedUnlock(); err != nil {
 		return nil, err
 	}
 	return &ActionResult{
 		Success:   true,
-		Message:   "【Root】已解除 6606 系统级锁定（原策略已留存备份）。",
+		Message:   "【管理员】已解除系统级锁定（原策略已留存备份）。",
 		Dashboard: a.GetDashboard(),
 	}, nil
 }
@@ -626,7 +813,7 @@ func (a *App) LaunchCodex() (*ActionResult, error) {
 		}
 	}
 	if err := installer.LaunchOfficialCodex(a.bgCtx()); err != nil {
-		return nil, fmt.Errorf("启动 Codex 失败，请先点击「一键下载并安装 Codex」完成安装: %w", err)
+		return nil, fmt.Errorf("启动 Codex 失败，请先点击「下载并安装 Codex」完成安装: %w", err)
 	}
 	return &ActionResult{
 		Success:   true,
@@ -636,13 +823,17 @@ func (a *App) LaunchCodex() (*ActionResult, error) {
 }
 
 func defaultTokenName(role config.KeyRole) string {
+	prefix := config.GetActiveProfile().TokenPrefix
+	if prefix == "" {
+		prefix = "Codex"
+	}
 	switch role {
 	case config.RoleImage:
-		return "6606-Codex-Image"
+		return prefix + "-Image"
 	case config.RoleVideo:
-		return "6606-Codex-Video"
+		return prefix + "-Video"
 	default:
-		return "6606-Codex"
+		return prefix
 	}
 }
 

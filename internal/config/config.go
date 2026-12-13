@@ -3,25 +3,282 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	SiteURL             = "https://www.6606.ai"
-	DocsURL             = "https://docs.6606.ai"
-	MainAPIBaseURL      = "https://api.6606.ai"
-	CFAPIBaseURL        = "https://cf.6606.ai"
-	ProviderID          = "cwj6606"
-	ProviderDisplay     = "创无界 6606"
-	MCPServerName       = "cwj6606_media"
-	DefaultWinCodexURL  = "https://www.6606.ai/downloads/codex/ChatGPT-x64.msix"
-	DefaultMacArm64URL  = "https://www.6606.ai/downloads/codex/Codex-arm64.dmg"
-	DefaultMacAmd64URL  = "https://www.6606.ai/downloads/codex/Codex-amd64.dmg"
+	SiteURL            = "https://www.6606.ai"
+	DocsURL            = "https://docs.6606.ai"
+	MainAPIBaseURL     = "https://api.6606.ai"
+	CFAPIBaseURL       = "https://cf.6606.ai"
+	ProviderID         = "cwj6606"
+	ProviderDisplay    = "创无界 6606"
+	MCPServerName      = "cwj6606_media"
+	DefaultWinCodexURL = "https://www.6606.ai/downloads/codex/ChatGPT-x64.msix"
+	DefaultMacArm64URL = "https://www.6606.ai/downloads/codex/Codex-arm64.dmg"
+	DefaultMacAmd64URL = "https://www.6606.ai/downloads/codex/Codex-amd64.dmg"
 )
+
+type Edition string
+
+const (
+	EditionMain  Edition = "main"
+	EditionAgent Edition = "agent"
+)
+
+type APIRouteOption struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	URL         string `json:"url"`
+	Description string `json:"description"`
+}
+
+// AgentFileConfig 是代理商版同目录 agent.json 的极简配置结构：
+// 代理商只需要填写一个 domain 字段，其他品牌名、Logo、API 线路、文档地址全部自动拉取！
+type AgentFileConfig struct {
+	Domain             string `json:"domain"`
+	OfflineDownloadURL string `json:"offline_download_url,omitempty"`
+}
+
+type RuntimeProfile struct {
+	Edition            Edition
+	AgentConfigPath    string
+	AgentConfigured    bool
+	AgentDomain        string
+	AgentOfflineURL    string
+	SiteURL            string
+	DocsURL            string
+	BrandName          string
+	ShortBadge         string
+	LogoURL            string
+	ProviderID         string
+	MCPServerName      string
+	SkillName          string
+	StateSubDir        string
+	CatalogFileName    string
+	PolicyMarker       string
+	TokenPrefix        string
+	Routes             []APIRouteOption
+	DefaultOfflineURLs map[string]string
+}
+
+var (
+	runtimeMu      sync.RWMutex
+	activeProfile  = MainProfile()
+	overrideState  string // 供 cwj-auth / cwj-media-mcp 通过 --state-dir 指定精确状态目录
+)
+
+func MainProfile() RuntimeProfile {
+	return RuntimeProfile{
+		Edition:         EditionMain,
+		AgentConfigured: true,
+		SiteURL:         SiteURL,
+		DocsURL:         DocsURL,
+		BrandName:       "6606.ai",
+		ShortBadge:      "6606",
+		ProviderID:      ProviderID,
+		MCPServerName:   MCPServerName,
+		SkillName:       "6606-media",
+		StateSubDir:     "6606codex",
+		CatalogFileName: "cwj6606-models.json",
+		PolicyMarker:    "# 6606Codex-Managed-Policy",
+		TokenPrefix:     "6606-Codex",
+		Routes: []APIRouteOption{
+			{ID: "main", Name: "国内直连主线（CN2 GIA）", URL: MainAPIBaseURL, Description: "6606.ai 国内低延迟主线路"},
+			{ID: "cf", Name: "CF 全球加速备选线", URL: CFAPIBaseURL, Description: "Cloudflare 全球加速备选线路"},
+		},
+		DefaultOfflineURLs: map[string]string{
+			"windows":      DefaultWinCodexURL,
+			"darwin_arm64": DefaultMacArm64URL,
+			"darwin_amd64": DefaultMacAmd64URL,
+		},
+	}
+}
+
+func SetActiveProfile(p RuntimeProfile) {
+	runtimeMu.Lock()
+	activeProfile = p
+	runtimeMu.Unlock()
+}
+
+func GetActiveProfile() RuntimeProfile {
+	runtimeMu.RLock()
+	defer runtimeMu.RUnlock()
+	p := activeProfile
+	if len(p.Routes) > 0 {
+		routes := make([]APIRouteOption, len(p.Routes))
+		copy(routes, p.Routes)
+		p.Routes = routes
+	}
+	return p
+}
+
+func SetStateDirOverride(dir string) {
+	runtimeMu.Lock()
+	overrideState = strings.TrimSpace(dir)
+	runtimeMu.Unlock()
+}
+
+// NormalizeAgentDomain 规范化代理商域名（支持直接写 demo.example.com 或 https://demo.example.com）。
+func NormalizeAgentDomain(raw string) (siteURL string, host string, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", errors.New("代理商域名不能为空")
+	}
+	if strings.Contains(strings.ToLower(s), "your-agent-domain") || strings.Contains(s, "你的代理商域名") {
+		return "", "", errors.New("请先将 agent.json 中的示例域名替换为您真实的代理商域名")
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Hostname() == "" {
+		return "", "", errors.New("代理商域名格式无效，请填写类似 https://ai.example.com 的域名")
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return "", "", errors.New("代理商域名仅支持 https 或 http 协议")
+	}
+	if u.Scheme == "http" && u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" {
+		u.Scheme = "https"
+	}
+	cleanHost := strings.ToLower(u.Host)
+	return u.Scheme + "://" + cleanHost, strings.ToLower(u.Hostname()), nil
+}
+
+func AgentSlugFromHost(host string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(host) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	s := strings.Trim(b.String(), "_")
+	for strings.Contains(s, "__") {
+		s = strings.ReplaceAll(s, "__", "_")
+	}
+	if s == "" {
+		return "site"
+	}
+	if len(s) > 36 {
+		s = s[:36]
+	}
+	return s
+}
+
+func BuildAgentProfile(domainRaw, cfgPath, customOfflineURL string) (RuntimeProfile, error) {
+	siteURL, host, err := NormalizeAgentDomain(domainRaw)
+	if err != nil {
+		return RuntimeProfile{
+			Edition:         EditionAgent,
+			AgentConfigPath: cfgPath,
+			AgentConfigured: false,
+			BrandName:       "Codex 代理商专版",
+			ShortBadge:      "AI",
+			PolicyMarker:    "# CodexAgent-Managed-Policy",
+		}, err
+	}
+	slug := AgentSlugFromHost(host)
+	badge := strings.ToUpper(host)
+	if parts := strings.Split(host, "."); len(parts) > 0 && len(parts[0]) > 0 {
+		badge = strings.ToUpper(parts[0])
+	}
+	if len(badge) > 4 {
+		badge = badge[:4]
+	}
+
+	return RuntimeProfile{
+		Edition:         EditionAgent,
+		AgentConfigPath: cfgPath,
+		AgentConfigured: true,
+		AgentDomain:     host,
+		AgentOfflineURL: strings.TrimSpace(customOfflineURL),
+		SiteURL:         siteURL,
+		DocsURL:         siteURL + "/docs",
+		BrandName:       host,
+		ShortBadge:      badge,
+		ProviderID:      "agent_" + slug,
+		MCPServerName:   "agent_media",
+		SkillName:       "agent-media",
+		StateSubDir:     "agent-" + slug,
+		CatalogFileName: "agent-" + slug + "-models.json",
+		PolicyMarker:    "# CodexAgent-Managed-Policy",
+		TokenPrefix:     "Codex-Agent",
+		Routes: []APIRouteOption{
+			{ID: "primary", Name: "专属接口主线", URL: siteURL, Description: siteURL},
+		},
+		DefaultOfflineURLs: map[string]string{
+			"windows":      siteURL + "/downloads/codex/ChatGPT-x64.msix",
+			"darwin_arm64": siteURL + "/downloads/codex/Codex-arm64.dmg",
+			"darwin_amd64": siteURL + "/downloads/codex/Codex-amd64.dmg",
+		},
+	}, nil
+}
+
+// FindOrDefaultAgentConfigPath 在软件同目录（含 macOS .app 同级目录）与当前工作目录查找 agent.json。
+func FindOrDefaultAgentConfigPath() (foundPath string, defaultWritePath string) {
+	candidates := make([]string, 0, 5)
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates, filepath.Join(exeDir, "agent.json"))
+		// macOS: Foo.app/Contents/MacOS/CodexAgent -> Foo.app 同级目录
+		if runtime.GOOS == "darwin" && strings.Contains(exeDir, ".app/Contents/MacOS") {
+			appParent := filepath.Dir(filepath.Dir(filepath.Dir(exeDir)))
+			candidates = append(candidates, filepath.Join(appParent, "agent.json"))
+		}
+	}
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(wd, "agent.json"))
+	}
+
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p, p
+		}
+	}
+	if len(candidates) > 0 {
+		return "", candidates[0]
+	}
+	return "", "agent.json"
+}
+
+func LoadAgentConfigFile() (*AgentFileConfig, string, error) {
+	found, defPath := FindOrDefaultAgentConfigPath()
+	if found == "" {
+		return nil, defPath, os.ErrNotExist
+	}
+	raw, err := os.ReadFile(found)
+	if err != nil {
+		return nil, found, err
+	}
+	raw = []byte(strings.TrimPrefix(string(raw), "\uFEFF"))
+	var cfg AgentFileConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, found, errors.New("agent.json 格式有误，请检查是否为合法 JSON，例如 {\"domain\": \"https://你的域名.com\"}")
+	}
+	return &cfg, found, nil
+}
+
+func SaveAgentConfigFile(targetPath string, fileCfg AgentFileConfig) error {
+	if strings.TrimSpace(targetPath) == "" {
+		_, targetPath = FindOrDefaultAgentConfigPath()
+	}
+	data, err := json.MarshalIndent(fileCfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(targetPath, append(data, '\n'), 0o644)
+}
 
 type KeyRole string
 
@@ -54,44 +311,88 @@ type MediaSettings struct {
 	DefaultImageSize    string    `json:"default_image_size"`
 	DefaultImageQuality string    `json:"default_image_quality"`
 
-	VideoMode            MediaMode `json:"video_mode"`
-	DefaultVideoModel    string    `json:"default_video_model"`
-	DefaultVideoAspect   string    `json:"default_video_aspect"`
-	DefaultVideoRes      string    `json:"default_video_resolution"`
-	DefaultVideoSeconds  int       `json:"default_video_seconds"`
-	OutputDir            string    `json:"output_dir"`
+	VideoMode           MediaMode `json:"video_mode"`
+	DefaultVideoModel   string    `json:"default_video_model"`
+	DefaultVideoAspect  string    `json:"default_video_aspect"`
+	DefaultVideoRes     string    `json:"default_video_resolution"`
+	DefaultVideoSeconds int       `json:"default_video_seconds"`
+	OutputDir           string    `json:"output_dir"`
 }
 
 type AppConfig struct {
-	Version              int           `json:"version"`
-	Route                string        `json:"route"` // "main" (api.6606.ai) 或 "cf" (cf.6606.ai)
-	Username             string        `json:"username"`
-	UserID               int           `json:"user_id"`
-	DefaultChatModel     string        `json:"default_chat_model"`
-	DefaultReasoning     string        `json:"default_reasoning"`
-	AutoSyncModels       bool          `json:"auto_sync_models"`
-	GuideDismissed       bool          `json:"guide_dismissed"`
-	RemoteCatalogURL     string        `json:"remote_catalog_url"`      // 预留：未来对接 6606 后台可视化开关接口
-	OfflineDownloadURL   string        `json:"offline_download_url"`    // 服务器存放的官方原版离线包下载地址
-	Chat                 RoleSlot      `json:"chat"`
-	Image                RoleSlot      `json:"image"`
-	Video                RoleSlot      `json:"video"`
-	Media                MediaSettings `json:"media"`
-	LastCatalogSyncAt    string        `json:"last_catalog_sync_at"`
-	LastCatalogSource    string        `json:"last_catalog_source"`
-	LastCatalogModelCnt  int           `json:"last_catalog_model_count"`
+	Version             int              `json:"version"`
+	Edition             Edition          `json:"edition"`
+	BrandName           string           `json:"brand_name"`
+	SiteURL             string           `json:"site_url"`
+	Route               string           `json:"route"` // 选中的线路 ID（如 main / cf / primary / route_0）
+	ActiveAPIBaseURL    string           `json:"active_api_base_url"`
+	AllowedAPIBaseURLs  []string         `json:"allowed_api_base_urls"`
+	Username            string           `json:"username"`
+	UserID              int              `json:"user_id"`
+	DefaultChatModel    string           `json:"default_chat_model"`
+	DefaultReasoning    string           `json:"default_reasoning"`
+	AutoSyncModels      bool             `json:"auto_sync_models"`
+	GuideDismissed      bool             `json:"guide_dismissed"`
+	RemoteCatalogURL    string           `json:"remote_catalog_url"`
+	OfflineDownloadURL  string           `json:"offline_download_url"`
+	Chat                RoleSlot         `json:"chat"`
+	Image               RoleSlot         `json:"image"`
+	Video               RoleSlot         `json:"video"`
+	Media               MediaSettings    `json:"media"`
+	LastCatalogSyncAt   string           `json:"last_catalog_sync_at"`
+	LastCatalogSource   string           `json:"last_catalog_source"`
+	LastCatalogModelCnt int              `json:"last_catalog_model_count"`
 }
 
-// AllowedAPIBaseURL 强制限制仅允许 6606.ai 官方两条线路，绝不允许外部地址。
+// APIBaseURL 仅返回当前版本允许的官方/代理商专属线路，绝不放开外部第三方地址。
 func (c *AppConfig) APIBaseURL() string {
-	if strings.EqualFold(strings.TrimSpace(c.Route), "cf") {
-		return CFAPIBaseURL
+	prof := GetActiveProfile()
+	if len(prof.Routes) > 0 {
+		for _, r := range prof.Routes {
+			if r.ID == c.Route && strings.TrimSpace(r.URL) != "" {
+				return strings.TrimRight(strings.TrimSpace(r.URL), "/")
+			}
+		}
+		if strings.TrimSpace(prof.Routes[0].URL) != "" {
+			return strings.TrimRight(strings.TrimSpace(prof.Routes[0].URL), "/")
+		}
+	}
+	if u := strings.TrimRight(strings.TrimSpace(c.ActiveAPIBaseURL), "/"); u != "" {
+		return u
 	}
 	return MainAPIBaseURL
 }
 
 func (c *AppConfig) APIV1URL() string {
 	return c.APIBaseURL() + "/v1"
+}
+
+func (c *AppConfig) IsAllowedAPIURL(raw string) bool {
+	target := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if target == "" {
+		return false
+	}
+	prof := GetActiveProfile()
+	if prof.Edition == EditionMain {
+		return target == MainAPIBaseURL || target == CFAPIBaseURL
+	}
+	for _, r := range prof.Routes {
+		if strings.EqualFold(strings.TrimRight(strings.TrimSpace(r.URL), "/"), target) {
+			return true
+		}
+	}
+	for _, u := range c.AllowedAPIBaseURLs {
+		if strings.EqualFold(strings.TrimRight(strings.TrimSpace(u), "/"), target) {
+			return true
+		}
+	}
+	if prof.SiteURL != "" && strings.EqualFold(strings.TrimRight(prof.SiteURL, "/"), target) {
+		return true
+	}
+	if c.ActiveAPIBaseURL != "" && strings.EqualFold(strings.TrimRight(c.ActiveAPIBaseURL, "/"), target) {
+		return true
+	}
+	return false
 }
 
 func CodexHomeDir() (string, error) {
@@ -110,11 +411,21 @@ func CodexHomeDir() (string, error) {
 }
 
 func StateDir() (string, error) {
+	runtimeMu.RLock()
+	ov := overrideState
+	sub := activeProfile.StateSubDir
+	runtimeMu.RUnlock()
+	if ov != "" {
+		return ov, nil
+	}
+	if sub == "" {
+		sub = "6606codex"
+	}
 	codexHome, err := CodexHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(codexHome, "6606codex"), nil
+	return filepath.Join(codexHome, sub), nil
 }
 
 func ConfigPath() (string, error) {
@@ -141,9 +452,9 @@ func SystemBinDir() string {
 		return SystemPolicyDir()
 	}
 	if runtime.GOOS == "darwin" {
-		return "/Library/Application Support/6606Codex"
+		return "/Library/Application Support/CodexManager"
 	}
-	return "/usr/local/lib/6606codex"
+	return "/usr/local/lib/codexmanager"
 }
 
 func SystemRequirementsPath() string {
@@ -151,10 +462,14 @@ func SystemRequirementsPath() string {
 }
 
 func SystemCatalogPath() string {
-	if runtime.GOOS == "windows" {
-		return filepath.Join(SystemPolicyDir(), "cwj6606-models.json")
+	name := GetActiveProfile().CatalogFileName
+	if name == "" {
+		name = "cwj6606-models.json"
 	}
-	return filepath.Join(SystemBinDir(), "cwj6606-models.json")
+	if runtime.GOOS == "windows" {
+		return filepath.Join(SystemPolicyDir(), name)
+	}
+	return filepath.Join(SystemBinDir(), name)
 }
 
 func SystemAuthBinPath() string {
@@ -174,17 +489,40 @@ func SystemMCPBinPath() string {
 func DefaultOutputDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return "6606-media"
+		return "codex-media"
 	}
-	return filepath.Join(home, "Pictures", "6606Codex")
+	prof := GetActiveProfile()
+	folder := "6606Codex"
+	if prof.Edition == EditionAgent {
+		folder = "CodexMedia"
+	}
+	return filepath.Join(home, "Pictures", folder)
 }
 
 func Default() *AppConfig {
+	prof := GetActiveProfile()
+	defaultRoute := "main"
+	if len(prof.Routes) > 0 {
+		defaultRoute = prof.Routes[0].ID
+	}
+	allowed := make([]string, 0, len(prof.Routes))
+	for _, r := range prof.Routes {
+		allowed = append(allowed, strings.TrimRight(r.URL, "/"))
+	}
+	activeURL := MainAPIBaseURL
+	if len(allowed) > 0 {
+		activeURL = allowed[0]
+	}
 	return &AppConfig{
-		Version:          1,
-		Route:            "main",
-		DefaultReasoning: "medium",
-		AutoSyncModels:   true,
+		Version:            1,
+		Edition:            prof.Edition,
+		BrandName:          prof.BrandName,
+		SiteURL:            prof.SiteURL,
+		Route:              defaultRoute,
+		ActiveAPIBaseURL:   activeURL,
+		AllowedAPIBaseURLs: allowed,
+		DefaultReasoning:   "medium",
+		AutoSyncModels:     true,
 		Media: MediaSettings{
 			ImageMode:           MediaModeAsk,
 			DefaultImageSize:    "1:1",
@@ -219,8 +557,34 @@ func Load() (*AppConfig, error) {
 }
 
 func (c *AppConfig) Normalize() {
-	if c.Route != "main" && c.Route != "cf" {
-		c.Route = "main"
+	prof := GetActiveProfile()
+	if c.Edition == "" {
+		c.Edition = prof.Edition
+	}
+	if prof.BrandName != "" {
+		c.BrandName = prof.BrandName
+	}
+	if prof.SiteURL != "" {
+		c.SiteURL = prof.SiteURL
+	}
+	if len(prof.Routes) > 0 {
+		found := false
+		allowed := make([]string, 0, len(prof.Routes))
+		for _, r := range prof.Routes {
+			u := strings.TrimRight(strings.TrimSpace(r.URL), "/")
+			if u != "" {
+				allowed = append(allowed, u)
+			}
+			if r.ID == c.Route {
+				found = true
+				c.ActiveAPIBaseURL = u
+			}
+		}
+		if !found {
+			c.Route = prof.Routes[0].ID
+			c.ActiveAPIBaseURL = strings.TrimRight(strings.TrimSpace(prof.Routes[0].URL), "/")
+		}
+		c.AllowedAPIBaseURLs = allowed
 	}
 	if c.DefaultReasoning == "" {
 		c.DefaultReasoning = "medium"

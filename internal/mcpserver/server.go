@@ -91,7 +91,7 @@ func (s *Server) handle(ctx context.Context, req *rpcRequest) rpcResponse {
 					"tools": map[string]any{},
 				},
 				"serverInfo": map[string]any{
-					"name":    config.MCPServerName,
+					"name":    "codex_media_mcp",
 					"version": "1.0.0",
 				},
 			},
@@ -137,7 +137,7 @@ func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "cwj_get_media_config",
-			"description": "查询用户在「6606 Codex 专属管家」里配置的生图分组与视频分组状态、默认模型与交互模式（ask=先问用户选哪个模型，default=直接用默认模型）。出图或出视频前应先调用此工具。",
+			"description": "查询用户在 Codex 管家软件里配置的生图分组与视频分组状态、默认模型与交互模式（ask=先问用户选哪个模型，default=直接用默认模型）。出图或出视频前应先调用此工具。",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -145,7 +145,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "cwj_list_image_models",
-			"description": "使用用户配置的 6606 生图分组密钥，实时拉取该分组当前可用的全部生图模型及其支持的比例、画质和参考图数量规范。",
+			"description": "使用用户配置的生图分组密钥，实时拉取该分组当前可用的全部生图模型及其支持的比例、画质和参考图数量规范。",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -153,7 +153,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "cwj_generate_image",
-			"description": "使用 6606 生图分组密钥生成或编辑图片，并自动下载保存到本地目录。提交后若失败请勿擅自重试。",
+			"description": "使用生图分组密钥生成或编辑图片，并自动下载保存到本地目录。提交后若失败请勿擅自重试。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -188,7 +188,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "cwj_list_video_models",
-			"description": "使用用户配置的 6606 视频分组密钥，实时拉取该分组当前可用的全部视频模型及其支持的画幅、清晰度、秒数范围与注意事项。",
+			"description": "使用用户配置的视频分组密钥，实时拉取该分组当前可用的全部视频模型及其支持的画幅、清晰度、秒数范围与注意事项。",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -196,7 +196,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "cwj_generate_video",
-			"description": "使用 6606 视频分组密钥生成视频，自动轮询任务并在完成后校验视频文件头保存到本地目录。提交后若失败或超时严禁自动重提以防重复扣费。",
+			"description": "使用视频分组密钥生成视频，自动轮询任务并在完成后校验视频文件头保存到本地目录。提交后若失败或超时严禁自动重提以防重复扣费。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -266,7 +266,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "cwj_list_image_models":
 		key, err := secret.Load(config.RoleImage)
 		if err != nil {
-			return errObj("尚未配置 6606 生图分组密钥，请提醒用户打开「6606 Codex 专属管家」配置生图分组密钥。"), true
+			return errObj("尚未配置生图分组密钥，请提醒用户打开 Codex 管家软件配置生图分组密钥。"), true
 		}
 		models, err := ListAvailableImageModels(ctx, cfg.APIBaseURL(), key)
 		if err != nil {
@@ -282,7 +282,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "cwj_generate_image":
 		key, err := secret.Load(config.RoleImage)
 		if err != nil {
-			return errObj("尚未配置 6606 生图分组密钥，请先在「6606 Codex 专属管家」里配置。"), true
+			return errObj("尚未配置生图分组密钥，请先在 Codex 管家软件里配置。"), true
 		}
 		var args struct {
 			Prompt          string   `json:"prompt"`
@@ -331,7 +331,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "cwj_list_video_models":
 		key, err := secret.Load(config.RoleVideo)
 		if err != nil {
-			return errObj("尚未配置 6606 视频分组密钥，请提醒用户打开「6606 Codex 专属管家」配置视频分组密钥。"), true
+			return errObj("尚未配置视频分组密钥，请提醒用户打开 Codex 管家软件配置视频分组密钥。"), true
 		}
 		models, err := ListAvailableVideoModels(ctx, cfg.APIBaseURL(), key)
 		if err != nil {
@@ -347,7 +347,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "cwj_generate_video":
 		key, err := secret.Load(config.RoleVideo)
 		if err != nil {
-			return errObj("尚未配置 6606 视频分组密钥，请先在「6606 Codex 专属管家」里配置。"), true
+			return errObj("尚未配置视频分组密钥，请先在 Codex 管家软件里配置。"), true
 		}
 		var args struct {
 			Prompt      string `json:"prompt"`

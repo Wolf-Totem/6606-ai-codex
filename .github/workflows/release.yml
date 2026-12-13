@@ -1,4 +1,4 @@
-name: Build 6606 Codex Manager (Win + macOS)
+name: Build 6606 Codex Manager & Agent Edition (Win + macOS)
 
 on:
   workflow_dispatch:
@@ -22,13 +22,20 @@ jobs:
           node-version: "22"
       - name: Install Wails CLI
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
-      - name: Build Windows x64 Single EXE
+      - name: Build Main Edition (Windows x64)
         shell: pwsh
         run: .\scripts\build-windows.ps1
+      - name: Build Agent Edition (Windows x64)
+        shell: pwsh
+        run: .\scripts\build-agent-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: 6606Codex-windows-x64
+          name: 6606Codex-main-windows-x64
           path: build/bin/6606Codex.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodexAgent-windows-x64
+          path: build/agent-windows-x64/
 
   build-macos:
     strategy:
@@ -48,12 +55,21 @@ jobs:
           node-version: "22"
       - name: Install Wails CLI
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
-      - name: Build macOS DMG (${{ matrix.arch }})
+      - name: Build Main Edition (macOS ${{ matrix.arch }})
         run: |
           export PATH="$HOME/go/bin:$PATH"
           chmod +x scripts/build-macos.sh
           ./scripts/build-macos.sh "${{ matrix.arch }}"
+      - name: Build Agent Edition (macOS ${{ matrix.arch }})
+        run: |
+          export PATH="$HOME/go/bin:$PATH"
+          chmod +x scripts/build-agent-macos.sh
+          ./scripts/build-agent-macos.sh "${{ matrix.arch }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: 6606Codex-macos-${{ matrix.arch }}
+          name: 6606Codex-main-macos-${{ matrix.arch }}
           path: build/bin/6606Codex-macos-${{ matrix.arch }}.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodexAgent-macos-${{ matrix.arch }}
+          path: build/CodexAgent-macos-${{ matrix.arch }}.zip

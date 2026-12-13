@@ -68,3 +68,30 @@ command = "old-path"
 		t.Fatalf("expected exactly one cwj6606_media block, got:\n%s", merged)
 	}
 }
+
+func TestAgentEditionRequirementsIsWhiteLabel(t *testing.T) {
+	orig := config.GetActiveProfile()
+	t.Cleanup(func() { config.SetActiveProfile(orig) })
+
+	prof, err := config.BuildAgentProfile("https://ai.partner.example", "agent.json", "")
+	if err != nil {
+		t.Fatalf("BuildAgentProfile failed: %v", err)
+	}
+	prof.BrandName = "星火AI"
+	prof.Routes = []config.APIRouteOption{
+		{ID: "route_1", Name: "专属专线", URL: "https://api.partner.example"},
+	}
+	config.SetActiveProfile(prof)
+
+	cfg := config.Default()
+	toml := BuildRequirementsTOML(cfg)
+	if strings.Contains(strings.ToLower(toml), "6606") || strings.Contains(toml, "创无界") {
+		t.Fatalf("agent requirements.toml leaked main-site branding:\n%s", toml)
+	}
+	if !strings.Contains(toml, `base_url = "https://api.partner.example/v1"`) {
+		t.Fatalf("missing agent base_url:\n%s", toml)
+	}
+	if !strings.Contains(toml, `"--state-dir"`) {
+		t.Fatalf("expected --state-dir isolation arg in agent auth helper:\n%s", toml)
+	}
+}

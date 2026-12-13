@@ -30,18 +30,22 @@
 
 ## 本地编译打包
 
-### Windows（产出单文件 `build\bin\6606Codex.exe`）
-```powershell
-.\scripts\build-windows.ps1
-```
-> 若要发「完整离线包」，把官方原版 `ChatGPT-x64.msix` 与 `6606Codex.exe` 放在同一个文件夹一起压缩分发即可；若发「精简版」，仅发单个 `6606Codex.exe`（约 10-15MB）。
+一套代码可编出 **主站版** 和 **代理商版** 两套独立成品：
 
-### macOS（本机或 GitHub Actions 自动产出 `.dmg`）
-```bash
-chmod +x scripts/build-macos.sh
-./scripts/build-macos.sh arm64   # Apple Silicon (M1/M2/M3/M4)
-./scripts/build-macos.sh amd64   # Intel Mac
-```
+### 1. 主站版（无需配置文件，开箱即用 `6606.ai`）
+- **Windows**：运行 `.\scripts\build-windows.ps1`，产出单文件 `build\bin\6606Codex.exe`
+- **macOS**：运行 `./scripts/build-macos.sh arm64`（或 `amd64`），产出 `build/bin/6606Codex-macos-*.dmg`
+
+### 2. 代理商版（同目录仅放 `agent.json` 填一行域名，其余全部自动）
+- **Windows**：运行 `.\scripts\build-agent-windows.ps1`，产出 `build\agent-windows-x64\`（含 `CodexAgent.exe` + `agent.json` + `使用说明-代理商.txt`）
+- **macOS**：运行 `./scripts/build-agent-macos.sh arm64`（或 `amd64`），产出 `build/CodexAgent-macos-*.zip`
+- **代理商只需改 `agent.json` 这一行**：
+  ```json
+  {
+    "domain": "https://你的代理商域名.com"
+  }
+  ```
+  启动时自动请求 `https://你的代理商域名.com/api/status` 同步品牌名、Logo、文档和专属线路，界面与底层配置不露出主站信息；代理商站长或 Root 登录后解锁管理员高级面板。
 
 ---
 

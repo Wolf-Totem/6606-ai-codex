@@ -31,6 +31,10 @@ import { api, DashboardState, DownloadProgress, GroupItem, MediaSettings } from 
 type TabKey = "home" | "guide" | "keys" | "media" | "settings";
 type RoleKey = "chat" | "image" | "video";
 
+function stripScheme(raw: string): string {
+  return raw.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabKey>("home");
   const [dash, setDash] = useState<DashboardState | null>(null);
@@ -38,6 +42,10 @@ export default function App() {
   const [toast, setToast] = useState<{ kind: "ok" | "err" | "warn"; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string>("");
   const [dlProgress, setDlProgress] = useState<DownloadProgress | null>(null);
+  const [logoBroken, setLogoBroken] = useState(false);
+
+  // 代理商首次未配置 agent.json 时的域名输入
+  const [agentDomainInput, setAgentDomainInput] = useState("");
 
   // 登录与分组状态
   const [username, setUsername] = useState("");
@@ -68,7 +76,7 @@ export default function App() {
     video: "视频分组",
   });
 
-  // 媒体设置 & 基础/Root 设置
+  // 媒体设置 & 基础/管理员设置
   const [offlinePath, setOfflinePath] = useState("");
   const [mediaForm, setMediaForm] = useState<MediaSettings | null>(null);
   const [defaultChatModel, setDefaultChatModel] = useState("");
@@ -81,6 +89,7 @@ export default function App() {
 
   const applyDashboard = (d: DashboardState) => {
     setDash(d);
+    setLogoBroken(false);
     if (d.config.username && !username) setUsername(d.config.username);
     if (d.codex.offline_package_path && !offlinePath) setOfflinePath(d.codex.offline_package_path);
     setMediaForm({ ...d.config.media });
@@ -169,8 +178,15 @@ export default function App() {
     });
   };
 
+  const handleSaveAgentDomain = () =>
+    run("正在写入 agent.json 并自动拉取代理商站点配置...", async () => {
+      const res = await api.configureAgentDomain(agentDomainInput);
+      applyDashboard(res.dashboard);
+      notify("ok", res.message);
+    });
+
   const handleLogin = () =>
-    run("正在登录 6606 账号...", async () => {
+    run("正在登录账号...", async () => {
       const res = await api.login6606(username, password);
       if (res.need_2fa) {
         setNeed2FA(true);
@@ -181,8 +197,11 @@ export default function App() {
       setPassword("");
       await loadGroupsAndAutoPick();
       await refresh();
-      const rootTag = res.user.role >= 100 ? "（已识别 Root 管理员权限，已解锁高级管理面板）" : "";
-      notify("ok", `登录成功！欢迎 ${res.user.username}，已自动拉取你的全部可用分组。${rootTag}`);
+      const adminTag =
+        res.user.role >= 100 || (dash?.site.edition === "agent" && res.user.is_agent)
+          ? "（已识别管理员权限，已解锁高级管理面板）"
+          : "";
+      notify("ok", `登录成功！欢迎 ${res.user.username}，已自动拉取你的全部可用分组。${adminTag}`);
     });
 
   const handleVerify2FA = () =>
@@ -193,8 +212,7 @@ export default function App() {
       setPassword("");
       await loadGroupsAndAutoPick();
       await refresh();
-      const rootTag = res.user.role >= 100 ? "（已识别 Root 管理员权限）" : "";
-      notify("ok", `两步验证通过！欢迎 ${res.user.username}，已自动拉取可用分组。${rootTag}`);
+      notify("ok", `两步验证通过！欢迎 ${res.user.username}，已自动拉取可用分组。`);
     });
 
   const handleLogout = () =>
@@ -209,7 +227,7 @@ export default function App() {
     run("正在获取/创建分组密钥并拉取模型...", async () => {
       const groupName = selectedGroup[role];
       if (!groupName) {
-        throw new Error("请先登录 6606 账号并选择对应分组");
+        throw new Error("请先登录账号并选择对应分组");
       }
       const res = await api.autoBindGroupKey(role, groupName);
       applyDashboard(res.dashboard);
@@ -217,7 +235,7 @@ export default function App() {
     });
 
   const handleManualSave = (role: RoleKey) =>
-    run("正在联网核验 6606 密钥并拉取模型...", async () => {
+    run("正在联网核验密钥并拉取模型...", async () => {
       const res = await api.saveManualKey(role, manualKey[role], manualLabel[role]);
       applyDashboard(res.dashboard);
       setManualKey((p) => ({ ...p, [role]: "" }));
@@ -239,7 +257,7 @@ export default function App() {
     });
 
   const handleApplyConfig = () =>
-    run("正在同步最新模型并启用 6606 配置（如弹出系统权限确认请点允许）...", async () => {
+    run("正在同步最新模型并启用配置（如弹出系统权限确认请点允许）...", async () => {
       const res = await api.applyLockAndActivate(offlinePath);
       applyDashboard(res.dashboard);
       notify("ok", res.message);
@@ -269,7 +287,7 @@ export default function App() {
     });
 
   const handleUnlock = () => {
-    if (!window.confirm("【Root 操作确认】确定要解除 6606 系统级锁定吗？解除后 CC-Switch 或个人配置将可自由切换服务商。")) {
+    if (!window.confirm("【管理员操作确认】确定要解除系统级锁定吗？解除后 CC-Switch 或个人配置将可自由切换服务商。")) {
       return;
     }
     run("正在解除系统级锁定...", async () => {
@@ -282,13 +300,88 @@ export default function App() {
   if (!dash || !mediaForm) {
     return (
       <div style={{ padding: 40, textAlign: "center", color: "#475569" }}>
-        正在初始化 6606 Codex 专属管家...
+        正在初始化 Codex 专属管家...
       </div>
     );
   }
 
-  const { config: cfg, codex, lock, is_root: isRoot, setup_ready: setupReady } = dash;
+  const { site, config: cfg, codex, lock, is_root: isAdmin, setup_ready: setupReady } = dash;
+  const isAgentEdition = site.edition === "agent";
+  const brand = site.brand_name || "AI 平台";
   const platformName = dash.platform === "darwin" ? "macOS" : "Windows";
+  const adminBadgeLabel = isAgentEdition ? "站长管理员" : "Root 管理员";
+
+  // 代理商版如果同目录 agent.json 尚未配置真实域名，展示超简洁的一行域名配置页
+  if (isAgentEdition && !site.agent_configured) {
+    return (
+      <div style={{ maxWidth: 640, margin: "64px auto", padding: "0 20px" }}>
+        <div className="card">
+          <div className="card-title" style={{ fontSize: 19, marginBottom: 8 }}>
+            <Globe size={22} color="#2563eb" /> 代理商专版 · 首次域名配置
+          </div>
+          <p className="card-sub" style={{ fontSize: 13.5 }}>
+            只需填写代理商自己的域名，软件会自动读取站点名称、Logo、专属线路和文档地址，无需写其他任何配置。
+          </p>
+
+          {site.agent_init_error && (
+            <div className="toast warn" style={{ marginBottom: 14 }}>
+              <span>{site.agent_init_error}</span>
+            </div>
+          )}
+
+          {toast && (
+            <div className={`toast ${toast.kind}`} style={{ marginBottom: 14 }}>
+              <span>{toast.text}</span>
+            </div>
+          )}
+
+          <div className="field">
+            <label>代理商站点域名（例如 https://ai.example.com 或 ai.example.com）</label>
+            <input
+              className="input"
+              placeholder="https://你的代理商域名.com"
+              value={agentDomainInput}
+              onChange={(e) => setAgentDomainInput(e.target.value)}
+            />
+          </div>
+
+          <div className="row" style={{ marginBottom: 16 }}>
+            <button
+              className="btn btn-primary"
+              disabled={!!busy || !agentDomainInput.trim()}
+              onClick={handleSaveAgentDomain}
+            >
+              <Sparkles size={15} /> 保存到 agent.json 并自动加载
+            </button>
+            <button
+              className="btn"
+              disabled={!!busy}
+              onClick={() =>
+                run("正在重新读取 agent.json...", async () => {
+                  const res = await api.reloadAgentSite();
+                  applyDashboard(res.dashboard);
+                })
+              }
+            >
+              <RefreshCw size={14} /> 已手动改好，重新读取
+            </button>
+          </div>
+
+          <div className="guide-banner" style={{ marginBottom: 0 }}>
+            <strong>分发给客户的方法（超简单）：</strong>
+            <div style={{ fontSize: 12.5, marginTop: 6 }}>
+              1. 填好上面的域名后，软件会在同目录自动生成 <span className="mono">{site.agent_config_path || "agent.json"}</span>（内容只有一行 <span className="mono">{`{"domain": "https://你的域名"}`}</span>）。
+              <br />
+              2. 把本程序和这个 <span className="mono">agent.json</span> 放进同一个文件夹压缩发给客户，客户打开后直接就是您的专属品牌软件，绝不显示本初始化页！
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const activeRouteObj =
+    site.routes.find((r) => r.id === cfg.route) || site.routes[0] || { id: "primary", name: "专属主线", url: site.site_url, description: "" };
 
   const step1Done = codex.installed;
   const step2Done = cfg.chat.configured;
@@ -378,7 +471,7 @@ export default function App() {
           <div>
             {groups.length === 0 ? (
               <div style={{ fontSize: 12.5, color: "#64748b", marginBottom: 8 }}>
-                请先在上方登录你的 6606 账号，登录成功后会自动列出你的全部分组，点一下即可自动创建或复用密钥。
+                请先在上方登录你的 {brand} 账号，登录成功后会自动列出你的全部分组，点一下即可自动创建或复用密钥。
               </div>
             ) : (
               <div className="row">
@@ -411,7 +504,7 @@ export default function App() {
         ) : (
           <div className="grid-2">
             <div className="field" style={{ marginBottom: 0 }}>
-              <label>粘贴 6606 密钥（sk-...）</label>
+              <label>粘贴 {brand} 密钥（sk-...）</label>
               <input
                 type="password"
                 className="input"
@@ -448,13 +541,28 @@ export default function App() {
     <div className="layout">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-badge">6606</div>
-          <div>
-            <div className="brand-title">6606 Codex 管家</div>
-            <div className="brand-sub">创无界专版 · {platformName}</div>
-            {isRoot && (
+          <div className="brand-badge" style={{ overflow: "hidden" }}>
+            {site.logo_url && !logoBroken ? (
+              <img
+                src={site.logo_url}
+                alt={brand}
+                style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                onError={() => setLogoBroken(true)}
+              />
+            ) : (
+              site.short_badge
+            )}
+          </div>
+          <div style={{ minWidth: 0 }}>
+            <div className="brand-title" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {brand} Codex
+            </div>
+            <div className="brand-sub">
+              {isAgentEdition ? `专属定制版 · ${platformName}` : `创无界专版 · ${platformName}`}
+            </div>
+            {isAdmin && (
               <div className="root-pill">
-                <Crown size={11} /> Root 管理员
+                <Crown size={11} /> {adminBadgeLabel}
               </div>
             )}
           </div>
@@ -473,64 +581,60 @@ export default function App() {
           <ImageIcon size={17} /> 生图与生视频设置
         </button>
         <button className={`nav-btn ${tab === "settings" ? "active" : ""}`} onClick={() => setTab("settings")}>
-          <Settings size={17} /> {isRoot ? "线路与 Root 高级" : "线路与模型设置"}
+          <Settings size={17} /> {isAdmin ? "线路与管理员高级" : "线路与模型设置"}
         </button>
 
-        {/* 左侧菜单常驻：6606 中转站地址快捷键 */}
+        {/* 左侧菜单常驻：中转站网址与线路快捷入口（自动跟随主站或代理商域名） */}
         <div className="sidebar-shortcuts">
-          <div className="shortcut-heading">6606 中转站快捷入口</div>
+          <div className="shortcut-heading">{brand} 中转站快捷入口</div>
 
-          <button
-            className="shortcut-item"
-            title="打开 6606.ai 官网注册、充值或查看余额"
-            onClick={() => api.openExternalURL(dash.default_urls.site)}
-          >
-            <span className="shortcut-left">
-              <Globe size={13} color="#38bdf8" /> 6606.ai 官网充值
-            </span>
-            <ExternalLink size={12} color="#94a3b8" />
-          </button>
+          {site.site_url && (
+            <button
+              className="shortcut-item"
+              title={`打开 ${site.site_url} 注册、充值或查看余额`}
+              onClick={() => api.openExternalURL(site.site_url)}
+            >
+              <span className="shortcut-left">
+                <Globe size={13} color="#38bdf8" /> {stripScheme(site.site_url)} 官网
+              </span>
+              <ExternalLink size={12} color="#94a3b8" />
+            </button>
+          )}
 
-          <button
-            className="shortcut-item"
-            title="打开 6606.ai 使用文档"
-            onClick={() => api.openExternalURL(dash.default_urls.docs)}
-          >
-            <span className="shortcut-left">
-              <BookOpen size={13} color="#38bdf8" /> 使用文档 docs.6606.ai
-            </span>
-            <ExternalLink size={12} color="#94a3b8" />
-          </button>
+          {site.docs_url && (
+            <button
+              className="shortcut-item"
+              title={`打开 ${site.docs_url}`}
+              onClick={() => api.openExternalURL(site.docs_url)}
+            >
+              <span className="shortcut-left">
+                <BookOpen size={13} color="#38bdf8" /> 使用文档
+              </span>
+              <ExternalLink size={12} color="#94a3b8" />
+            </button>
+          )}
 
-          <button
-            className="shortcut-item"
-            title="点击复制国内直连主线地址"
-            onClick={() => copyText("api_main", dash.default_urls.api_main)}
-          >
-            <span className="shortcut-left">
-              <Zap size={13} color="#fbbf24" /> api.6606.ai（主线）
-            </span>
-            <span className="shortcut-tag">
-              {copiedKey === "api_main" ? <Check size={12} /> : <Copy size={12} />}
-            </span>
-          </button>
-
-          <button
-            className="shortcut-item"
-            title="点击复制 CF 全球加速备选地址"
-            onClick={() => copyText("api_cf", dash.default_urls.api_cf)}
-          >
-            <span className="shortcut-left">
-              <Zap size={13} color="#fb923c" /> cf.6606.ai（备选）
-            </span>
-            <span className="shortcut-tag">
-              {copiedKey === "api_cf" ? <Check size={12} /> : <Copy size={12} />}
-            </span>
-          </button>
+          {site.routes.map((r, idx) => (
+            <button
+              key={r.id}
+              className="shortcut-item"
+              title={`点击复制 ${r.url}`}
+              onClick={() => copyText(r.id, r.url)}
+            >
+              <span className="shortcut-left">
+                <Zap size={13} color={idx === 0 ? "#fbbf24" : "#fb923c"} /> {stripScheme(r.url)}
+              </span>
+              <span className="shortcut-tag">
+                {copiedKey === r.id ? <Check size={12} /> : <Copy size={12} />}
+              </span>
+            </button>
+          ))}
         </div>
 
         <div className="sidebar-footer">
-          <div>当前线路：{cfg.route === "cf" ? "CF 加速备选线" : "6606 国内主线"}</div>
+          <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            当前线路：{activeRouteObj.name}
+          </div>
           <div style={{ marginTop: 4 }}>
             接入状态：{setupReady ? "🟢 已就绪" : "🟡 待配置"}
           </div>
@@ -541,24 +645,43 @@ export default function App() {
         <div className="topbar">
           <div>
             <h1 className="page-title">
-              {tab === "home" && "欢迎使用 6606 Codex 管家"}
+              {tab === "home" && `欢迎使用 ${brand} Codex 管家`}
               {tab === "guide" && "小白新手指南（跟着 5 步点就能用）"}
-              {tab === "keys" && "6606 账号登录与多分组密钥"}
+              {tab === "keys" && `${brand} 账号登录与多分组密钥`}
               {tab === "media" && "Codex 内置生图与生视频设置"}
-              {tab === "settings" && (isRoot ? "线路、模型与 Root 管理设置" : "6606 线路与默认模型设置")}
+              {tab === "settings" && (isAdmin ? "线路、模型与管理员设置" : `${brand} 线路与默认模型设置`)}
             </h1>
             <p className="page-desc">
               {tab === "home" && "自动下载安装官方原版 Codex、一键同步最新模型，支持在对话框直接画图与做视频"}
               {tab === "guide" && "每一步都写得清清楚楚，做完哪一步会自动打绿勾，完全不怕迷路"}
-              {tab === "keys" && "对话（推荐 0.4X）、生图、视频三组密钥分开配置，全系统加密保存"}
+              {tab === "keys" && "对话、生图、视频三组密钥分开配置，全系统加密保存"}
               {tab === "media" && "在 Codex 聊天框说一句话就能出图、改图、做视频，支持每次询问模型或用默认模型"}
-              {tab === "settings" && "切换 6606 国内主线或 CF 加速备选线，调整默认对话模型与思考深度"}
+              {tab === "settings" && `切换 ${brand} 专属线路，调整默认对话模型与思考深度`}
             </p>
           </div>
-          <button className="btn btn-sm" disabled={!!busy} onClick={() => run("正在刷新状态...", refresh)}>
+          <button
+            className="btn btn-sm"
+            disabled={!!busy}
+            onClick={() =>
+              run("正在刷新状态...", async () => {
+                if (isAgentEdition) {
+                  const res = await api.reloadAgentSite();
+                  applyDashboard(res.dashboard);
+                } else {
+                  await refresh();
+                }
+              })
+            }
+          >
             <RefreshCw size={14} /> 刷新状态
           </button>
         </div>
+
+        {site.agent_init_error && (
+          <div className="toast warn">
+            <span>{site.agent_init_error}</span>
+          </div>
+        )}
 
         {/* 实时离线包下载进度提示条 */}
         {dlProgress && (dlProgress.status === "downloading" || dlProgress.status === "launching") && (
@@ -608,11 +731,11 @@ export default function App() {
           </div>
         )}
 
-        {/* 仅 Root 管理员登录时才展示防切走告警条 */}
-        {isRoot && lock.user_config_tampered && lock.system_locked && (
+        {/* 仅管理员登录时才展示防切走告警条 */}
+        {isAdmin && lock.user_config_tampered && lock.system_locked && (
           <div className="toast ok">
             <div>
-              <strong>【Root 监控】系统级防切走已生效！</strong> 检测到个人配置曾被 CC-Switch 等工具改为{" "}
+              <strong>【{adminBadgeLabel}】系统级防切走已生效！</strong> 检测到个人配置曾被 CC-Switch 等工具改为{" "}
               <span className="mono">{lock.user_config_provider}</span>，但系统策略仍强制锁死在{" "}
               <span className="mono">{lock.locked_base_url}</span>。
             </div>
@@ -635,7 +758,6 @@ export default function App() {
         {/* ==================== 首页：一键配置与启动 ==================== */}
         {tab === "home" && (
           <>
-            {/* 可关闭的小白新手快捷引导条 */}
             {!cfg.guide_dismissed && (
               <div className="guide-banner">
                 <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
@@ -644,7 +766,7 @@ export default function App() {
                       👋 第一次用？跟着 4 步点完马上就能用（大白话版）
                     </div>
                     <div style={{ fontSize: 12.5, color: "#1e40af" }}>
-                      ① 没装 Codex 先点「一键下载并安装 Codex」→ ② 去左侧「账号与分组密钥」登录 6606 自动建 0.4X 对话密钥（可选绑生图/视频密钥）→ ③ 点下方「一键应用配置并启用」→ ④ 点「启动 Codex」开始聊天画图做视频！
+                      ① 没装 Codex 先点「下载并安装 Codex」→ ② 去左侧「账号与分组密钥」登录 {brand} 自动建对话密钥（可选绑生图/视频密钥）→ ③ 点下方「一键应用配置并启用」→ ④ 点「启动 Codex」开始聊天画图做视频！
                     </div>
                   </div>
                   <div className="row" style={{ flexShrink: 0 }}>
@@ -664,7 +786,6 @@ export default function App() {
             )}
 
             <div className="grid-3">
-              {/* 卡片 1：Codex 客户端安装与下载 */}
               <div className="card" style={{ marginBottom: 0 }}>
                 <div className="card-title">1. 官方原版 Codex</div>
                 <div style={{ marginBottom: 8 }}>
@@ -678,7 +799,7 @@ export default function App() {
                     ? "已就绪！后续会直接跟随官方自动更新，无需重装。"
                     : codex.offline_package_path
                     ? "检测到当前目录已附带离线安装包，点下面按钮直接打开安装。"
-                    : "点下面按钮将从 6606 服务器下载官方离线包到当前目录，下完自动打开安装界面。"}
+                    : "点下面按钮将自动下载官方离线包到当前目录，下完自动打开安装界面。"}
                 </div>
                 <div className="row">
                   {!codex.installed && (
@@ -718,15 +839,14 @@ export default function App() {
                 </div>
               </div>
 
-              {/* 卡片 2：普通用户看简洁的「6606 专线接入状态」；仅 Root 管理员看底层系统策略详情 */}
-              <div className={`card ${isRoot ? "card-root" : ""}`} style={{ marginBottom: 0 }}>
+              <div className={`card ${isAdmin ? "card-root" : ""}`} style={{ marginBottom: 0 }}>
                 <div className="card-title">
-                  {isRoot ? (
+                  {isAdmin ? (
                     <>
-                      <Crown size={15} color="#d97706" /> 2. Root 系统锁定诊断
+                      <Crown size={15} color="#d97706" /> 2. {adminBadgeLabel}锁定诊断
                     </>
                   ) : (
-                    "2. 6606 专线接入状态"
+                    `2. ${brand} 专线接入状态`
                   )}
                 </div>
                 <div style={{ marginBottom: 8 }}>
@@ -734,7 +854,7 @@ export default function App() {
                     {setupReady ? "已就绪，可以直接使用" : "待应用配置"}
                   </span>
                 </div>
-                {isRoot ? (
+                {isAdmin ? (
                   <div style={{ fontSize: 12, color: "#78350f" }}>
                     <div>
                       系统锁状态：{lock.system_locked ? "✅ 已写入 requirements.toml" : "⚠ 未写入系统锁"}
@@ -751,13 +871,12 @@ export default function App() {
                 ) : (
                   <div style={{ fontSize: 12, color: "#64748b" }}>
                     {setupReady
-                      ? "6606 专线与内置生图/生视频功能均已就绪，点下方「启动 Codex」即可开始使用。"
+                      ? `${brand} 专线与内置生图/生视频功能均已就绪，点下方「启动 Codex」即可开始使用。`
                       : "配好对话密钥后，点下方「一键应用配置并启用」即可自动完成全部对接。"}
                   </div>
                 )}
               </div>
 
-              {/* 卡片 3：分组密钥与模型 */}
               <div className="card" style={{ marginBottom: 0 }}>
                 <div className="card-title">3. 分组密钥与可用模型</div>
                 <div style={{ fontSize: 12.5, display: "grid", gap: 5 }}>
@@ -782,7 +901,7 @@ export default function App() {
                 <Sparkles size={17} color="#2563eb" /> 快捷操作
               </div>
               <p className="card-sub">
-                配置好对话密钥后点一次「一键应用配置并启用」即可自动同步最新模型并启用生图/生视频功能。以后 6606 上新模型，点「同步最新模型」就能直接用上。
+                配置好对话密钥后点一次「一键应用配置并启用」即可自动同步最新模型并启用生图/生视频功能。以后 {brand} 上新模型，点「同步最新模型」就能直接用上。
               </p>
               <div className="row">
                 <button
@@ -821,7 +940,7 @@ export default function App() {
           </>
         )}
 
-        {/* ==================== 小白新手指南（左侧菜单专属页） ==================== */}
+        {/* ==================== 小白新手指南 ==================== */}
         {tab === "guide" && (
           <>
             <div className="card" style={{ background: "#eff6ff", borderColor: "#bfdbfe" }}>
@@ -843,7 +962,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* 第一步 */}
             <div className={`step-card ${step1Done ? "done" : ""}`}>
               <div className="step-num">{step1Done ? <Check size={18} /> : "1"}</div>
               <div className="step-body">
@@ -858,7 +976,7 @@ export default function App() {
                 </p>
                 <ol className="step-detail-list">
                   <li>点击下方蓝色按钮 <strong>「一键下载并安装 Codex」</strong>。</li>
-                  <li>如果当前文件夹里还没有安装包，管家会自动从 6606 服务器下载到当前目录，顶部会出现 <strong>「下载 Codex 中.....」</strong> 进度条。</li>
+                  <li>如果当前文件夹里还没有安装包，管家会自动从服务器下载到当前目录，顶部会出现 <strong>「下载 Codex 中.....」</strong> 进度条。</li>
                   <li>下载完成后会自动为您打开官方安装窗口，您只需在弹出窗口里点一下 <strong>「安装」</strong>（Mac 用户把图标拖进「应用程序」文件夹）。</li>
                   <li>安装完成后回到本管家，点右上角 <strong>「刷新状态」</strong>，看到变成绿色的「已安装」就进入第二步！</li>
                 </ol>
@@ -870,23 +988,22 @@ export default function App() {
               </div>
             </div>
 
-            {/* 第二步 */}
             <div className={`step-card ${step2Done ? "done" : ""}`}>
               <div className="step-num">{step2Done ? <Check size={18} /> : "2"}</div>
               <div className="step-body">
                 <div className="step-title">
-                  第二步：登录 6606 账号，一键创建 0.4X 对话密钥（必填）
+                  第二步：登录 {brand} 账号，一键创建对话密钥（必填）
                   <span className={`badge ${step2Done ? "ok" : "warn"}`}>
                     {step2Done ? `已完成（${cfg.chat.group_name}）` : "待完成"}
                   </span>
                 </div>
                 <p className="step-desc">
-                  让 Codex 连上 6606 高速低价专线，省去自己翻网页复制密钥的麻烦。
+                  让 Codex 连上 {brand} 专属高速专线，省去自己翻网页复制密钥的麻烦。
                 </p>
                 <ol className="step-detail-list">
-                  <li>如果还没有 6606 账号，先点左侧菜单底部的 <strong>「6606.ai 官网充值」</strong> 注册并充值一点余额。</li>
-                  <li>点击左侧 <strong>「账号与分组密钥」</strong>，输入你的 6606 账号和密码点 <strong>「登录并拉取分组」</strong>。</li>
-                  <li>在第一张卡片 <strong>「对话与写代码密钥」</strong> 里，系统会自动帮你选中带 <strong>★ 推荐 0.4X</strong> 的分组，直接点 <strong>「一键获取/创建并保存」</strong>！</li>
+                  <li>如果还没有 {brand} 账号，先点左侧菜单底部的 <strong>「官网」</strong> 快捷入口注册并充值一点余额。</li>
+                  <li>点击左侧 <strong>「账号与分组密钥」</strong>，输入你的 {brand} 账号和密码点 <strong>「登录并拉取分组」</strong>。</li>
+                  <li>在第一张卡片 <strong>「对话与写代码密钥」</strong> 里，选择你要用的分组（如有 0.4X 会自动标星推荐），直接点 <strong>「一键获取/创建并保存」</strong>！</li>
                   <li>如果你已经在网页建好了密钥，也可以切到「手动粘贴密钥」，把 <span className="mono">sk-...</span> 粘进去点「核验并保存」。</li>
                 </ol>
                 <button className="btn btn-sm btn-primary" onClick={() => setTab("keys")}>
@@ -895,7 +1012,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* 第三步 */}
             <div className={`step-card ${step3Done ? "done" : ""}`}>
               <div className="step-num">{step3Done ? <Check size={18} /> : "3"}</div>
               <div className="step-body">
@@ -923,7 +1039,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* 第四步 */}
             <div className={`step-card ${step4Done ? "done" : ""}`}>
               <div className="step-num">{step4Done ? <Check size={18} /> : "4"}</div>
               <div className="step-body">
@@ -947,7 +1062,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* 第五步 */}
             <div className="step-card">
               <div className="step-num">5</div>
               <div className="step-body">
@@ -956,9 +1070,9 @@ export default function App() {
                   一切就绪！以后直接从这里点「启动 Codex」（或者从开始菜单/应用程序里打开）就能用。
                 </p>
                 <ol className="step-detail-list">
-                  <li>打开 Codex 新建聊天，右下角/模型下拉框里就能直接选你 6606 分组里的最新对话模型。</li>
+                  <li>打开 Codex 新建聊天，模型下拉框里就能直接选你 {brand} 分组里的最新对话模型。</li>
                   <li>想画图时，直接打字说：<em>“帮我画一张科技感网站封面图”</em>；想做视频时说：<em>“帮我生成一个 5 秒产品展示视频”</em>，它会按你的设置询问或直接出图存盘！</li>
-                  <li>如果某天觉得访问有点卡，可以去左侧 <strong>「线路与模型设置」</strong> 切到 <strong>CF 全球加速备选线</strong>，再点一次「一键应用配置并启用」即可。</li>
+                  <li>如果某天觉得访问有点卡，可以去左侧 <strong>「线路与模型设置」</strong> 切换其他可用线路，再点一次「一键应用配置并启用」即可。</li>
                 </ol>
                 <button className="btn btn-sm btn-success" disabled={!!busy || !codex.installed} onClick={handleLaunch}>
                   <Play size={14} /> 立即启动 Codex
@@ -974,9 +1088,9 @@ export default function App() {
             <div className="card">
               <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
                 <div className="card-title" style={{ margin: 0 }}>
-                  <CheckCircle2 size={17} color="#2563eb" /> 6606 账号一键登录（自动拉取可用分组）
+                  <CheckCircle2 size={17} color="#2563eb" /> {brand} 账号一键登录（自动拉取可用分组）
                   {dash.logged_in && <span className="badge ok">已登录：{cfg.username}</span>}
-                  {isRoot && <span className="badge warn">👑 Root 管理员</span>}
+                  {isAdmin && <span className="badge warn">👑 {adminBadgeLabel}</span>}
                 </div>
                 {dash.logged_in && (
                   <button className="btn btn-sm" disabled={!!busy} onClick={handleLogout}>
@@ -985,13 +1099,13 @@ export default function App() {
                 )}
               </div>
               <p className="card-sub">
-                登录成功后会自动读取你账号下所有可用分组与倍率，帮你在下面一键复用或创建 0.4X 对话、生图、视频专属密钥（密码仅用于本次登录，绝不保存在本地）。
+                登录成功后会自动读取你账号下所有可用分组与倍率，帮你在下面一键复用或创建对话、生图、视频专属密钥（密码仅用于本次登录，绝不保存在本地）。
               </p>
               <div className="row">
                 <input
                   className="input"
                   style={{ maxWidth: 230 }}
-                  placeholder="6606 用户名或邮箱"
+                  placeholder={`${brand} 用户名或邮箱`}
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                 />
@@ -1255,39 +1369,29 @@ export default function App() {
           </>
         )}
 
-        {/* ==================== 线路与模型设置（普通用户基础项 + Root 管理员专属区） ==================== */}
+        {/* ==================== 线路与模型设置 ==================== */}
         {tab === "settings" && (
           <>
             <div className="card">
-              <div className="card-title">6606 专线线路切换</div>
-              <p className="card-sub">平时用国内直连主线最快；如果个别地区网络波动，可以切到 CF 全球加速备选线。</p>
+              <div className="card-title">{brand} 专线线路切换</div>
+              <p className="card-sub">点击即可在 {brand} 官方提供的线路间切换（自动从站点同步）。</p>
               <div className="radio-group">
-                <div
-                  className={`radio-card ${cfg.route === "main" ? "selected" : ""}`}
-                  onClick={() =>
-                    run("正在切换线路...", async () => {
-                      const res = await api.setRoute("main");
-                      applyDashboard(res.dashboard);
-                      notify("ok", res.message);
-                    })
-                  }
-                >
-                  <div className="radio-card-title">国内直连主线（CN2 GIA）</div>
-                  <div className="radio-card-desc">https://api.6606.ai/v1</div>
-                </div>
-                <div
-                  className={`radio-card ${cfg.route === "cf" ? "selected" : ""}`}
-                  onClick={() =>
-                    run("正在切换线路...", async () => {
-                      const res = await api.setRoute("cf");
-                      applyDashboard(res.dashboard);
-                      notify("ok", res.message);
-                    })
-                  }
-                >
-                  <div className="radio-card-title">CF 全球加速备选线</div>
-                  <div className="radio-card-desc">https://cf.6606.ai/v1</div>
-                </div>
+                {site.routes.map((r) => (
+                  <div
+                    key={r.id}
+                    className={`radio-card ${cfg.route === r.id ? "selected" : ""}`}
+                    onClick={() =>
+                      run("正在切换线路...", async () => {
+                        const res = await api.setRoute(r.id);
+                        applyDashboard(res.dashboard);
+                        notify("ok", res.message);
+                      })
+                    }
+                  >
+                    <div className="radio-card-title">{r.name}</div>
+                    <div className="radio-card-desc">{r.url}/v1</div>
+                  </div>
+                ))}
               </div>
             </div>
 
@@ -1354,32 +1458,41 @@ export default function App() {
               </button>
             </div>
 
-            {/* 仅登录 6606 Root 权限账号（role >= 100）时显示以下管理员高级区域 */}
-            {isRoot && (
+            {/* 仅管理员账号登录时显示以下高级区域 */}
+            {isAdmin && (
               <>
                 <div className="card card-root">
                   <div className="card-title" style={{ color: "#92400e" }}>
-                    <Crown size={17} color="#d97706" /> Root 管理员：服务器离线包与模型目录配置
+                    <Crown size={17} color="#d97706" /> {adminBadgeLabel}：服务器离线包与模型目录配置
                   </div>
                   <p className="card-sub">
-                    此区域仅登录 6606 Root 账号可见，普通用户端彻底隐藏。
+                    此区域仅登录 {adminBadgeLabel} 账号可见，普通用户端彻底隐藏。
                   </p>
+
+                  {isAgentEdition && (
+                    <div className="field">
+                      <label>当前代理商配置文件路径（只需填 domain 字段）</label>
+                      <div className="mono" style={{ padding: "8px 10px" }}>
+                        {site.agent_config_path || "agent.json"} → {site.site_url}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="field">
                     <label>服务器 Codex 官方离线包下载地址（留空则走默认地址）</label>
                     <input
                       className="input"
-                      placeholder="例如 https://www.6606.ai/downloads/codex/ChatGPT-x64.msix"
+                      placeholder={`例如 ${site.site_url}/downloads/codex/ChatGPT-x64.msix`}
                       value={offlineDownloadURL}
                       onChange={(e) => setOfflineDownloadURL(e.target.value)}
                     />
                   </div>
 
                   <div className="field">
-                    <label>6606 后台统一模型目录接口（可选预留，留空则按分组密钥自动合成）</label>
+                    <label>后台统一模型目录接口（可选预留，留空则按分组密钥自动合成）</label>
                     <input
                       className="input"
-                      placeholder="例如 https://api.6606.ai/v1/codex/catalog"
+                      placeholder="留空则默认按分组密钥实时拉取并套用官方最新模板"
                       value={remoteCatalogURL}
                       onChange={(e) => setRemoteCatalogURL(e.target.value)}
                     />
@@ -1411,26 +1524,26 @@ export default function App() {
                     className="btn btn-primary"
                     disabled={!!busy}
                     onClick={() =>
-                      run("正在保存 Root 高级配置...", async () => {
+                      run("正在保存管理员高级配置...", async () => {
                         const res = await api.saveRootSettings(remoteCatalogURL, offlineDownloadURL);
                         applyDashboard(res.dashboard);
                         notify("ok", res.message);
                       })
                     }
                   >
-                    保存 Root 高级配置
+                    保存管理员高级配置
                   </button>
                 </div>
 
                 <div className="card" style={{ borderColor: "#fecaca" }}>
                   <div className="card-title" style={{ color: "#991b1b" }}>
-                    <ShieldAlert size={17} /> 【Root 专属】解除 6606 系统级锁定（测试/卸载用）
+                    <ShieldAlert size={17} /> 【{adminBadgeLabel}专属】解除系统级锁定（测试/卸载用）
                   </div>
                   <p className="card-sub">
-                    系统锁定规则文件位于 <span className="mono">{lock.requirements_path}</span>。普通用户看不到此按钮；仅 Root 管理员可点此安全解除锁定（原文件留存备份）。
+                    系统锁定规则文件位于 <span className="mono">{lock.requirements_path}</span>。普通用户看不到此按钮；仅管理员可点此安全解除锁定（原文件留存备份）。
                   </p>
                   <button className="btn btn-danger" disabled={!!busy || !lock.system_locked} onClick={handleUnlock}>
-                    <Unlock size={15} /> 解除 6606 系统锁定
+                    <Unlock size={15} /> 解除系统级锁定
                   </button>
                 </div>
               </>

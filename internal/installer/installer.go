@@ -50,16 +50,29 @@ func SearchDirsForOfflinePackage() []string {
 	return dirs
 }
 
-// DefaultDownloadURL 根据当前系统返回默认的 6606 服务器 Codex 官方离线包地址。
+// DefaultDownloadURL 根据当前版本（主站版 / 代理商版）和系统返回默认的官方 Codex 离线包地址。
 func DefaultDownloadURL(customURL string) string {
 	if u := strings.TrimSpace(customURL); u != "" {
 		return u
 	}
+	prof := config.GetActiveProfile()
+	if prof.AgentOfflineURL != "" {
+		return prof.AgentOfflineURL
+	}
 	if runtime.GOOS == "darwin" {
 		if runtime.GOARCH == "amd64" {
+			if u := prof.DefaultOfflineURLs["darwin_amd64"]; u != "" {
+				return u
+			}
 			return config.DefaultMacAmd64URL
 		}
+		if u := prof.DefaultOfflineURLs["darwin_arm64"]; u != "" {
+			return u
+		}
 		return config.DefaultMacArm64URL
+	}
+	if u := prof.DefaultOfflineURLs["windows"]; u != "" {
+		return u
 	}
 	return config.DefaultWinCodexURL
 }

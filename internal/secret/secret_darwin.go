@@ -3,6 +3,8 @@
 package secret
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -11,7 +13,14 @@ import (
 	"github.com/6606ai/6606codex/internal/config"
 )
 
-const keychainService = "ai.6606.codex"
+func keychainServiceName() string {
+	dir, err := config.StateDir()
+	if err != nil || strings.HasSuffix(dir, "6606codex") {
+		return "ai.6606.codex"
+	}
+	sum := sha1.Sum([]byte(dir))
+	return "codex.agent." + hex.EncodeToString(sum[:6])
+}
 
 func keychainAccount(role config.KeyRole) string {
 	return "role-" + string(role)
@@ -28,7 +37,7 @@ func Save(role config.KeyRole, plain string) error {
 	}
 	cmd := exec.Command("/usr/bin/security", "add-generic-password",
 		"-a", keychainAccount(role),
-		"-s", keychainService,
+		"-s", keychainServiceName(),
 		"-w", p,
 		"-U",
 	)
@@ -45,7 +54,7 @@ func Load(role config.KeyRole) (string, error) {
 	}
 	cmd := exec.Command("/usr/bin/security", "find-generic-password",
 		"-a", keychainAccount(role),
-		"-s", keychainService,
+		"-s", keychainServiceName(),
 		"-w",
 	)
 	out, err := cmd.Output()
@@ -65,7 +74,7 @@ func Delete(role config.KeyRole) error {
 	}
 	_ = exec.Command("/usr/bin/security", "delete-generic-password",
 		"-a", keychainAccount(role),
-		"-s", keychainService,
+		"-s", keychainServiceName(),
 	).Run()
 	return nil
 }

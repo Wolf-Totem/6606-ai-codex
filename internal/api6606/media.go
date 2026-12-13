@@ -83,8 +83,9 @@ type VideoSpec struct {
 
 func validateBaseURL(apiBaseURL string) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
-	if base != config.MainAPIBaseURL && base != config.CFAPIBaseURL {
-		return "", errors.New("安全拦截：媒体接口仅允许访问 6606.ai 官方地址")
+	cfg, _ := config.Load()
+	if !cfg.IsAllowedAPIURL(base) {
+		return "", errors.New("安全拦截：媒体接口仅允许访问当前站点允许的官方地址")
 	}
 	return base, nil
 }

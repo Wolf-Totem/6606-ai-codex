@@ -76,6 +76,10 @@ func BuildCatalog(ctx context.Context, cfg *config.AppConfig, chatKey string, co
 		fallbackTemplate = defaultMinimalTemplate()
 	}
 
+	brand := config.GetActiveProfile().BrandName
+	if brand == "" {
+		brand = "AI"
+	}
 	// 5. 合并生成 Codex 兼容的完整模型目录
 	ordered := prioritizeChatModels(chatModels)
 	finalModels := make([]map[string]any, 0, len(ordered))
@@ -88,7 +92,7 @@ func BuildCatalog(ctx context.Context, cfg *config.AppConfig, chatKey string, co
 			entry = deepCloneMap(base)
 			entry["slug"] = slug
 			entry["display_name"] = formatDisplayName(slug)
-			entry["description"] = "6606.ai / " + formatDisplayName(slug)
+			entry["description"] = brand + " / " + formatDisplayName(slug)
 		}
 		entry["slug"] = slug
 		entry["visibility"] = "list"
@@ -98,7 +102,7 @@ func BuildCatalog(ctx context.Context, cfg *config.AppConfig, chatKey string, co
 	}
 
 	doc := map[string]any{
-		"_comment": fmt.Sprintf("6606.ai 自动同步目录 | %d 个模型 | 同步时间 %s | 模板来源: %s", len(finalModels), config.NowString(), templateInfo),
+		"_comment": fmt.Sprintf("%s 自动同步目录 | %d 个模型 | 同步时间 %s | 模板来源: %s", brand, len(finalModels), config.NowString(), templateInfo),
 		"models":   finalModels,
 	}
 	rawBytes, err := json.MarshalIndent(doc, "", "  ")
@@ -162,7 +166,7 @@ func tryFetchRemoteCatalog(ctx context.Context, remoteURL, chatKey string) (*Syn
 		CatalogBytes: body,
 		ModelSlugs:   slugs,
 		DefaultModel: slugs[0],
-		Source:       "6606 后台自动下发目录",
+		Source:       "后台自动下发目录",
 		TemplateInfo: remoteURL,
 	}, nil
 }
