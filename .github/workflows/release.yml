@@ -44,7 +44,7 @@ jobs:
     strategy:
       matrix:
         arch: [arm64, amd64]
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -93,13 +93,14 @@ jobs:
           set -euo pipefail
           ls -lh release-assets
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" \
-              --title "6606 Codex 专属管家 & Codex 启动器 ${TAG}" \
-              --notes "官网主站：https://www.6606.ai
-
-包含两套开箱即用安装包（Windows x64 / macOS Apple Silicon / macOS Intel）：
-- **6606Codex-windows-x64.exe** / **6606Codex-macos-*.dmg**：6606.ai 主站专版（免配置，直接登录使用）
-- **CodexLauncher-windows-x64.zip** / **CodexLauncher-macos-*.zip**：通用 **Codex 启动器**（内置 site.json，只需改一行域名即可自动同步任意 NewAPI/MMT 站点品牌、Logo、文档和线路）"
+            printf '%s\n' \
+              '官网主站：https://www.6606.ai' \
+              '' \
+              '包含两套开箱即用安装包（Windows x64 / macOS Apple Silicon / macOS Intel）：' \
+              '- **6606Codex-windows-x64.exe** / **6606Codex-macos-*.dmg**：6606.ai 主站专版（免配置，直接登录使用）' \
+              '- **CodexLauncher-windows-x64.zip** / **CodexLauncher-macos-*.zip**：通用 **Codex 启动器**（内置 site.json，只需改一行域名即可自动同步任意站点品牌、Logo、文档和线路）' \
+              > release-notes.md
+            gh release create "${TAG}" --title "6606 Codex 专属管家 & Codex 启动器 ${TAG}" --notes-file release-notes.md
           fi
           for f in release-assets/*; do
             [ -f "$f" ] || continue
