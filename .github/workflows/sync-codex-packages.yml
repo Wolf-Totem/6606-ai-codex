@@ -78,14 +78,23 @@ jobs:
             cp "pkg-out/${WIN_FILE}" "pkg-out/ChatGPT-x64.msix"
           else
             python3 - <<'WINPY'
-          import datetime, html, json, os, re, shutil, urllib.request
+          import datetime, html, json, os, re, shutil, subprocess
+
+          def curl_get(url):
+              return subprocess.check_output(["curl", "-fsSL", "--max-time", "30", url], text=True)
 
           def post_soap(url, body):
-              req = urllib.request.Request(url, data=body.encode("utf-8"), headers={"Content-Type": "application/soap+xml; charset=utf-8"})
-              return urllib.request.urlopen(req, timeout=30).read().decode("utf-8", errors="replace")
+              p = subprocess.run(
+                  ["curl", "-fsSL", "--max-time", "30", "-X", "POST", "-H", "Content-Type: application/soap+xml; charset=utf-8", "--data-binary", "@-", url],
+                  input=body.encode("utf-8"),
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  check=True,
+              )
+              return p.stdout.decode("utf-8", errors="replace")
 
           cat_url = "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=9PLM9XGG6VKS&market=US&languages=en-US"
-          cat = json.loads(urllib.request.urlopen(cat_url, timeout=20).read())
+          cat = json.loads(curl_get(cat_url))
           ful = cat["Products"][0]["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["FulfillmentData"]
           if isinstance(ful, str):
               ful = json.loads(ful)
@@ -166,8 +175,7 @@ jobs:
 
           out_path = os.path.join("pkg-out", f"Codex-{ver}-windows-x64.msix")
           print("Downloading official Windows MSIX to", out_path)
-          with urllib.request.urlopen(urls[0], timeout=600) as r, open(out_path, "wb") as f:
-              shutil.copyfileobj(r, f, length=1024 * 1024)
+          subprocess.check_call(["curl", "-fSL", "--retry", "3", "--max-time", "600", urls[0], "-o", out_path])
           size_mb = os.path.getsize(out_path) / (1024 * 1024)
           with open(out_path, "rb") as f:
               magic = f.read(4)
