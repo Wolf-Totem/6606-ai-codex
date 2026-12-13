@@ -14,17 +14,18 @@ import (
 )
 
 type CodexVersionItem struct {
-	Version    string  `json:"version"`
-	Platform   string  `json:"platform"` // windows | darwin
-	Arch       string  `json:"arch"`     // amd64 | arm64 | universal
-	Filename   string  `json:"filename"`
-	URL        string  `json:"url"`
-	SHA256     string  `json:"sha256,omitempty"`
-	SizeMB     float64 `json:"size_mb,omitempty"`
-	ReleasedAt string  `json:"released_at,omitempty"`
-	Notes      string  `json:"notes,omitempty"`
-	IsLatest   bool    `json:"is_latest,omitempty"`
-	SourceTag  string  `json:"source_tag,omitempty"` // 镜像服务器 / OpenAI 官方直链 / 本地离线包
+	Version     string  `json:"version"`
+	Platform    string  `json:"platform"` // windows | darwin
+	Arch        string  `json:"arch"`     // amd64 | arm64 | universal
+	Filename    string  `json:"filename"`
+	URL         string  `json:"url"`
+	FallbackURL string  `json:"fallback_url,omitempty"`
+	SHA256      string  `json:"sha256,omitempty"`
+	SizeMB      float64 `json:"size_mb,omitempty"`
+	ReleasedAt  string  `json:"released_at,omitempty"`
+	Notes       string  `json:"notes,omitempty"`
+	IsLatest    bool    `json:"is_latest,omitempty"`
+	SourceTag   string  `json:"source_tag,omitempty"` // R2 加速镜像 / 服务器兜底镜像 / 本地就绪
 }
 
 type CodexManifest struct {
@@ -33,73 +34,117 @@ type CodexManifest struct {
 	Packages  []CodexVersionItem `json:"packages"`
 }
 
-// FetchAvailableVersions 获取适合当前系统的 Codex 官方安装包版本列表（支持多版本选择安装）。
+// ServerCodexDirURL 返回当前版本的服务器兜底安装包目录（绝不走 GitHub）。
+func ServerCodexDirURL() string {
+	prof := config.GetActiveProfile()
+	if prof.Edition == config.EditionAgent && strings.TrimSpace(prof.SiteURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(prof.SiteURL), "/") + "/downloads/codex"
+	}
+	return config.ServerCodexBaseURL
+}
+
+// ServerFallbackURLForFilename 根据文件名拼出服务器兜底下载地址。
+func ServerFallbackURLForFilename(filename string) string {
+	fn := strings.TrimLeft(strings.TrimSpace(filename), "/")
+	if fn == "" {
+		return FallbackDownloadURL()
+	}
+	return ServerCodexDirURL() + "/" + fn
+}
+
+// FetchAvailableVersions 获取适合当前系统的 Codex 官方安装包版本列表：
+// 严格遵循「先从 R2 加速桶获取，连不上自动切换服务器兜底」，绝不依赖 GitHub。
 func FetchAvailableVersions(ctx context.Context, customManifestURL, customOfflineURL string) CodexManifest {
 	out := CodexManifest{
-		Source:   "官方默认来源",
+		Source:   "R2 加速桶（连不上自动切服务器）",
 		Packages: make([]CodexVersionItem, 0, 6),
 	}
 
-	// 1. 优先尝试拉取远程版本清单 codex-manifest.json（由定时同步工作流或站长服务器自动维护）
-	manifestURLs := make([]string, 0, 3)
+	// 1. 按优先级拉取远程版本清单 codex-manifest.json：管理员自定义 > R2 主地址 > 服务器兜底地址
+	type manifestCandidate struct {
+		url   string
+		label string
+	}
+	candidates := make([]manifestCandidate, 0, 4)
 	if u := strings.TrimSpace(customManifestURL); u != "" {
-		manifestURLs = append(manifestURLs, u)
+		candidates = append(candidates, manifestCandidate{url: u, label: "自定义镜像清单"})
 	}
 	if u := strings.TrimSpace(customOfflineURL); u != "" {
 		if idx := strings.LastIndex(u, "/"); idx > 8 {
-			manifestURLs = append(manifestURLs, u[:idx+1]+"codex-manifest.json")
+			candidates = append(candidates, manifestCandidate{url: u[:idx+1] + "codex-manifest.json", label: "自定义服务器清单"})
 		}
 	}
-	manifestURLs = append(manifestURLs, config.DefaultManifestURL)
+	candidates = append(candidates,
+		manifestCandidate{url: config.DefaultManifestURL, label: "R2 加速镜像"},
+		manifestCandidate{url: ServerCodexDirURL() + "/codex-manifest.json", label: "服务器兜底镜像"},
+	)
 
-	for _, mu := range manifestURLs {
-		if m, err := fetchManifestJSON(ctx, mu); err == nil && len(m.Packages) > 0 {
+	seen := map[string]bool{}
+	for _, cand := range candidates {
+		if cand.url == "" || seen[cand.url] {
+			continue
+		}
+		seen[cand.url] = true
+		if m, err := fetchManifestJSON(ctx, cand.url); err == nil && len(m.Packages) > 0 {
 			filtered := filterForCurrentPlatform(m.Packages)
 			if len(filtered) > 0 {
+				for i := range filtered {
+					if strings.TrimSpace(filtered[i].FallbackURL) == "" {
+						filtered[i].FallbackURL = ServerFallbackURLForFilename(filtered[i].Filename)
+					}
+					if filtered[i].SourceTag == "" {
+						filtered[i].SourceTag = cand.label
+					}
+				}
 				out.UpdatedAt = m.UpdatedAt
-				out.Source = "自动同步版本清单"
+				out.Source = cand.label
 				out.Packages = append(out.Packages, filtered...)
 				break
 			}
 		}
 	}
 
-	// 2. 若远程清单暂未包含条目，补充默认服务器直链 / 官方直链（保证随时可用）
+	// 2. 若远程清单暂未返回条目，补充 R2 主链 + 服务器兜底链默认条目
 	if len(out.Packages) == 0 {
+		primaryURL := DefaultDownloadURL(customOfflineURL)
+		fallbackURL := FallbackDownloadURL()
 		if runtime.GOOS == "darwin" {
 			if runtime.GOARCH == "amd64" {
 				out.Packages = append(out.Packages, CodexVersionItem{
-					Version:   "最新正式版（Intel Mac）",
-					Platform:  "darwin",
-					Arch:      "amd64",
-					Filename:  "Codex-latest-x64.dmg",
-					URL:       DefaultDownloadURL(customOfflineURL),
-					Notes:     "OpenAI 官方直链，下载到当前目录后自动打开安装",
-					IsLatest:  true,
-					SourceTag: "OpenAI 官方直链",
+					Version:     "最新正式版（Intel Mac）",
+					Platform:    "darwin",
+					Arch:        "amd64",
+					Filename:    "Codex-amd64.dmg",
+					URL:         primaryURL,
+					FallbackURL: fallbackURL,
+					Notes:       "优先从 R2 加速桶下载，异常时自动切服务器兜底；下完自动打开安装窗口",
+					IsLatest:    true,
+					SourceTag:   "R2 优先 / 服务器兜底",
 				})
 			} else {
 				out.Packages = append(out.Packages, CodexVersionItem{
-					Version:   "最新正式版（Apple Silicon M 系列）",
-					Platform:  "darwin",
-					Arch:      "arm64",
-					Filename:  "Codex.dmg",
-					URL:       DefaultDownloadURL(customOfflineURL),
-					Notes:     "OpenAI 官方直链，下载到当前目录后自动打开安装",
-					IsLatest:  true,
-					SourceTag: "OpenAI 官方直链",
+					Version:     "最新正式版（Apple Silicon M 系列）",
+					Platform:    "darwin",
+					Arch:        "arm64",
+					Filename:    "Codex-arm64.dmg",
+					URL:         primaryURL,
+					FallbackURL: fallbackURL,
+					Notes:       "优先从 R2 加速桶下载，异常时自动切服务器兜底；下完自动打开安装窗口",
+					IsLatest:    true,
+					SourceTag:   "R2 优先 / 服务器兜底",
 				})
 			}
 		} else {
 			out.Packages = append(out.Packages, CodexVersionItem{
-				Version:   "服务器托管最新版（Windows x64）",
-				Platform:  "windows",
-				Arch:      "amd64",
-				Filename:  "ChatGPT-x64.msix",
-				URL:       DefaultDownloadURL(customOfflineURL),
-				Notes:     "下载到当前目录后自动打开微软官方安装窗口，点击安装即可",
-				IsLatest:  true,
-				SourceTag: "服务器离线镜像",
+				Version:     "官方原版最新版（Windows x64）",
+				Platform:    "windows",
+				Arch:        "amd64",
+				Filename:    "ChatGPT-x64.msix",
+				URL:         primaryURL,
+				FallbackURL: fallbackURL,
+				Notes:       "优先从 R2 加速桶下载，异常时自动切服务器兜底；下完自动打开微软官方安装窗口",
+				IsLatest:    true,
+				SourceTag:   "R2 优先 / 服务器兜底",
 			})
 		}
 	}
@@ -135,7 +180,7 @@ func fetchManifestJSON(ctx context.Context, rawURL string) (*CodexManifest, erro
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "CodexLauncher/1.0")
+	req.Header.Set("User-Agent", "6606Codex/1.0")
 	req.Header.Set("Accept", "application/json")
 	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
 	if err != nil {

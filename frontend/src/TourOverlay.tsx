@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Sparkles, X } from "lucide-react";
 
 export interface TourStep {
@@ -26,6 +26,16 @@ interface RectBox {
   height: number;
 }
 
+interface PopSize {
+  width: number;
+  height: number;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  if (max < min) return min;
+  return Math.min(Math.max(v, min), max);
+}
+
 export default function TourOverlay({
   active,
   steps,
@@ -36,6 +46,8 @@ export default function TourOverlay({
   onFinish,
 }: TourOverlayProps) {
   const [rect, setRect] = useState<RectBox | null>(null);
+  const [popSize, setPopSize] = useState<PopSize>({ width: 370, height: 270 });
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const step = steps[stepIndex];
 
   useEffect(() => {
@@ -50,14 +62,31 @@ export default function TourOverlay({
     }
 
     let cancelled = false;
-    const measure = () => {
+
+    const measurePopover = () => {
+      if (cancelled || !popoverRef.current) return;
+      const pr = popoverRef.current.getBoundingClientRect();
+      if (pr.width > 0 && pr.height > 0) {
+        setPopSize((prev) =>
+          Math.abs(prev.width - pr.width) > 1 || Math.abs(prev.height - pr.height) > 1
+            ? { width: Math.ceil(pr.width), height: Math.ceil(pr.height) }
+            : prev
+        );
+      }
+    };
+
+    const measureTarget = (doScroll: boolean) => {
       if (cancelled) return;
       const el = document.querySelector(`[data-tour="${step.id}"]`) as HTMLElement | null;
       if (!el) {
         setRect(null);
+        measurePopover();
         return;
       }
-      el.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+      if (doScroll) {
+        // 使用即时滚动，避免平滑滚动尚未结束时测量坐标漂移导致浮窗偏位
+        el.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
+      }
       const r = el.getBoundingClientRect();
       const pad = 6;
       setRect({
@@ -66,19 +95,24 @@ export default function TourOverlay({
         width: Math.min(window.innerWidth - 12, r.width + pad * 2),
         height: Math.min(window.innerHeight - 12, r.height + pad * 2),
       });
+      measurePopover();
     };
 
-    const t1 = window.setTimeout(measure, 90);
-    const t2 = window.setTimeout(measure, 320);
-    window.addEventListener("resize", measure);
-    window.addEventListener("scroll", measure, true);
+    const onViewportChange = () => measureTarget(false);
+
+    const raf = window.requestAnimationFrame(() => measureTarget(true));
+    const t1 = window.setTimeout(() => measureTarget(true), 80);
+    const t2 = window.setTimeout(() => measureTarget(false), 220);
+    window.addEventListener("resize", onViewportChange);
+    window.addEventListener("scroll", onViewportChange, true);
 
     return () => {
       cancelled = true;
+      window.cancelAnimationFrame(raf);
       window.clearTimeout(t1);
       window.clearTimeout(t2);
-      window.removeEventListener("resize", measure);
-      window.removeEventListener("scroll", measure, true);
+      window.removeEventListener("resize", onViewportChange);
+      window.removeEventListener("scroll", onViewportChange, true);
     };
   }, [active, stepIndex, step]);
 
@@ -87,35 +121,65 @@ export default function TourOverlay({
   const isFirst = stepIndex === 0;
   const isLast = stepIndex === steps.length - 1;
 
-  // 智能计算浮窗位置，始终保证完整显示在窗口内
-  const popWidth = 370;
-  const popEstHeight = 220;
-  let popTop = Math.max(24, window.innerHeight / 2 - popEstHeight / 2);
-  let popLeft = Math.max(24, window.innerWidth / 2 - popWidth / 2);
+  // 按弹窗真实渲染尺寸计算四向候选位置，确保绝不覆盖高亮目标按钮
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const popWidth = Math.min(370, vw - 32);
+  const popHeight = popSize.height;
+  const gap = 16;
+  const edgePad = 16;
+
+  let popTop = clamp(vh / 2 - popHeight / 2, edgePad, vh - popHeight - edgePad);
+  let popLeft = clamp(vw / 2 - popWidth / 2, edgePad, vw - popWidth - edgePad);
+  let maxHeight: number | undefined = undefined;
 
   if (rect) {
-    const spaceBelow = window.innerHeight - (rect.top + rect.height);
-    const spaceAbove = rect.top;
-    const spaceRight = window.innerWidth - (rect.left + rect.width);
+    const spaceBelow = vh - (rect.top + rect.height) - edgePad;
+    const spaceAbove = rect.top - edgePad;
+    const spaceRight = vw - (rect.left + rect.width) - edgePad;
+    const spaceLeft = rect.left - edgePad;
 
-    if (spaceBelow >= popEstHeight + 20) {
-      popTop = rect.top + rect.height + 14;
-      popLeft = Math.min(Math.max(16, rect.left), window.innerWidth - popWidth - 16);
-    } else if (spaceAbove >= popEstHeight + 20) {
-      popTop = Math.max(16, rect.top - popEstHeight - 14);
-      popLeft = Math.min(Math.max(16, rect.left), window.innerWidth - popWidth - 16);
-    } else if (spaceRight >= popWidth + 24) {
-      popTop = Math.min(Math.max(16, rect.top), window.innerHeight - popEstHeight - 16);
-      popLeft = rect.left + rect.width + 14;
+    const alignedLeft = clamp(rect.left, edgePad, vw - popWidth - edgePad);
+    const alignedTop = clamp(rect.top, edgePad, vh - popHeight - edgePad);
+
+    if (spaceBelow >= popHeight + gap) {
+      // 放在目标正下方
+      popTop = rect.top + rect.height + gap;
+      popLeft = alignedLeft;
+    } else if (spaceAbove >= popHeight + gap) {
+      // 放在目标正上方（严格按真实高度减去 gap，绝不压到下方按钮）
+      popTop = rect.top - popHeight - gap;
+      popLeft = alignedLeft;
+    } else if (spaceRight >= popWidth + gap) {
+      // 放在目标右侧
+      popTop = alignedTop;
+      popLeft = rect.left + rect.width + gap;
+    } else if (spaceLeft >= popWidth + gap) {
+      // 放在目标左侧
+      popTop = alignedTop;
+      popLeft = rect.left - popWidth - gap;
     } else {
-      popTop = Math.max(16, window.innerHeight - popEstHeight - 20);
-      popLeft = Math.max(16, window.innerWidth - popWidth - 20);
+      // 窗口极小导致四周都不够整张弹窗时，挑剩余空间最大的一侧并限制弹窗高度，依然零遮挡目标
+      if (spaceAbove >= spaceBelow && spaceAbove >= 140) {
+        maxHeight = Math.max(140, spaceAbove - gap);
+        popTop = edgePad;
+        popLeft = alignedLeft;
+      } else if (spaceBelow >= 140) {
+        maxHeight = Math.max(140, spaceBelow - gap);
+        popTop = rect.top + rect.height + gap;
+        popLeft = alignedLeft;
+      } else if (spaceRight >= spaceLeft) {
+        popTop = edgePad;
+        popLeft = Math.min(rect.left + rect.width + gap, vw - popWidth - edgePad);
+      } else {
+        popTop = edgePad;
+        popLeft = edgePad;
+      }
     }
   }
 
   return (
     <div className="tour-root" role="dialog" aria-modal="true">
-      {/* 点击空白遮罩不误触底层，保持聚焦引导 */}
       {!rect && <div className="tour-backdrop-full" />}
 
       {rect && (
@@ -131,11 +195,14 @@ export default function TourOverlay({
       )}
 
       <div
+        ref={popoverRef}
         className="tour-popover"
         style={{
           top: popTop,
           left: popLeft,
           width: popWidth,
+          maxHeight,
+          overflowY: maxHeight ? "auto" : undefined,
         }}
       >
         <div className="tour-head">

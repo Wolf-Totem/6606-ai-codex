@@ -7,13 +7,13 @@
   "frontend:dev:watcher": "pnpm run dev",
   "frontend:dev:serverUrl": "auto",
   "author": {
-    "name": "6606.ai 创无界",
+    "name": "6606.ai",
     "email": "support@6606.ai"
   },
   "info": {
     "companyName": "6606.ai",
-    "productName": "6606 Codex 专属管家",
-    "productVersion": "1.0.0",
+    "productName": "6606.ai Codex 管家",
+    "productVersion": "1.0.1",
     "copyright": "Copyright © 2026 6606.ai",
     "comments": "6606.ai Codex 官方原版安装、系统级防切走锁定、自动分组密钥与内置生图生视频助手"
   }

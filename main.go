@@ -46,11 +46,13 @@ func main() {
 	}
 
 	edition := config.EditionMain
-	windowTitle := "6606 Codex 管家"
+	windowTitle := "6606.ai Codex 管家"
+	uniqueID := "ai.6606.codex.manager"
 	aboutMsg := "6606.ai 官方原版 Codex 安装、模型自动同步与内置生图生视频助手"
 	if buildEdition == string(config.EditionAgent) {
 		edition = config.EditionAgent
 		windowTitle = "Codex 启动器"
+		uniqueID = "ai.6606.codex.launcher"
 		aboutMsg = "Codex 启动器：官方原版安装、模型自动同步与内置生图生视频助手"
 	}
 
@@ -67,6 +69,13 @@ func main() {
 		BackgroundColour: &options.RGBA{R: 246, G: 248, B: 252, A: 1},
 		OnStartup:        app.startup,
 		OnBeforeClose:    app.beforeClose,
+		OnShutdown:       app.shutdown,
+		SingleInstanceLock: &options.SingleInstanceLock{
+			UniqueId: uniqueID,
+			OnSecondInstanceLaunch: func(_ options.SecondInstanceData) {
+				app.ShowWindow()
+			},
+		},
 		Bind: []interface{}{
 			app,
 		},

@@ -85,6 +85,7 @@ export interface CodexVersionItem {
   arch: string;
   filename: string;
   url: string;
+  fallback_url?: string;
   sha256?: string;
   size_mb?: number;
   released_at?: string;

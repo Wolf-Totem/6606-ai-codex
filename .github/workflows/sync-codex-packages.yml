@@ -1,17 +1,17 @@
-name: Sync Latest Official Codex Packages
+name: Sync Latest Official Codex Packages to R2
 
 on:
   schedule:
-    # 每天北京时间凌晨 04:00 自动拉取官方最新 Codex 安装包并更新版本清单
+    # 每天北京时间凌晨 04:00 自动从微软商店与 OpenAI 官方抓取最新原版 Codex 安装包并同步到 R2 加速桶
     - cron: "0 20 * * *"
   workflow_dispatch:
     inputs:
       windows_msix_url:
-        description: "可选：手动指定 Windows 官方原版 .msix 下载链接（留空则自动通过微软商店源解析）"
+        description: "可选：手动指定 Windows 官方原版 .msix 下载链接（留空则自动从微软商店官方源拉取最新签名包）"
         required: false
         default: ""
       windows_version:
-        description: "可选：手动指定 Windows 版本号（如 26.1207.868.0）"
+        description: "可选：手动指定 Windows 版本号（留空则自动解析）"
         required: false
         default: ""
 
@@ -24,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download latest official macOS Codex DMGs & build manifest
+      - name: Fetch latest official Windows MSIX & macOS DMGs and build manifest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WIN_URL_INPUT: ${{ github.event.inputs.windows_msix_url }}
@@ -34,8 +34,13 @@ jobs:
           set -euo pipefail
           mkdir -p pkg-out
 
-          # 1. 拉取之前已发布的 codex-manifest.json（保留历史版本供用户按版本选择安装）
-          gh release download codex-packages -p codex-manifest.json -D pkg-out 2>/dev/null || echo '{"updated_at":"","packages":[]}' > pkg-out/codex-manifest.json
+          # 1. 拉取之前已发布的 codex-manifest.json（优先从 R2 拉取，保留最近 5 个历史版本）
+          MANIFEST_SRC="${R2_PUBLIC_URL%/}/codex/codex-manifest.json"
+          if [ -n "${R2_PUBLIC_URL}" ] && curl -fsSL "${MANIFEST_SRC}" -o pkg-out/codex-manifest.json; then
+            echo "Loaded existing manifest from ${MANIFEST_SRC}"
+          else
+            echo '{"updated_at":"","packages":[]}' > pkg-out/codex-manifest.json
+          fi
 
           # 2. 从 OpenAI 官方直链拉取最新 macOS Apple Silicon 与 Intel 版 Codex.dmg
           curl -fSL "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg" -o pkg-out/Codex-arm64.dmg
@@ -62,18 +67,119 @@ jobs:
           X64_VER="$(get_dmg_version pkg-out/Codex-amd64.dmg)"
           ARM_FILE="Codex-${ARM_VER}-macos-arm64.dmg"
           X64_FILE="Codex-${X64_VER}-macos-amd64.dmg"
-          mv pkg-out/Codex-arm64.dmg "pkg-out/${ARM_FILE}"
-          mv pkg-out/Codex-amd64.dmg "pkg-out/${X64_FILE}"
+          cp pkg-out/Codex-arm64.dmg "pkg-out/${ARM_FILE}"
+          cp pkg-out/Codex-amd64.dmg "pkg-out/${X64_FILE}"
 
-          # 3. 如提供了 Windows 官方原版 .msix 地址，一并拉取并入库
-          WIN_FILE=""
+          # 3. 拉取微软商店官方签名的最新 Windows x64 OpenAI.Codex .msix（9PLM9XGG6VKS）
           if [ -n "${WIN_URL_INPUT}" ]; then
             WIN_VER="${WIN_VER_INPUT:-latest}"
             WIN_FILE="Codex-${WIN_VER}-windows-x64.msix"
             curl -fSL "${WIN_URL_INPUT}" -o "pkg-out/${WIN_FILE}"
+            cp "pkg-out/${WIN_FILE}" "pkg-out/ChatGPT-x64.msix"
+          else
+            python3 - <<'WINPY'
+          import datetime, html, json, os, re, shutil, urllib.request
+
+          def post_soap(url, body):
+              req = urllib.request.Request(url, data=body.encode("utf-8"), headers={"Content-Type": "application/soap+xml; charset=utf-8"})
+              return urllib.request.urlopen(req, timeout=30).read().decode("utf-8", errors="replace")
+
+          cat_url = "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=9PLM9XGG6VKS&market=US&languages=en-US"
+          cat = json.loads(urllib.request.urlopen(cat_url, timeout=20).read())
+          ful = cat["Products"][0]["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["FulfillmentData"]
+          if isinstance(ful, str):
+              ful = json.loads(ful)
+          wu_cat = ful["WuCategoryId"]
+
+          fe3 = "https://fe3.delivery.mp.microsoft.com/ClientWebService/client.asmx"
+          fe3_sec = fe3 + "/secured"
+          now = datetime.datetime.now(datetime.timezone.utc)
+          created = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+          expires = (now + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          sec_hdr = f'''<o:Security s:mustUnderstand="1" xmlns:o="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+            <u:Timestamp u:Id="_0" xmlns:u="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">
+              <u:Created>{created}</u:Created><u:Expires>{expires}</u:Expires>
+            </u:Timestamp>
+            <wuws:WindowsUpdateTicketsToken wsu:id="ClientMSA" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:wuws="http://schemas.microsoft.com/msus/2014/10/WindowsUpdateAuthorization">
+              <TicketType Name="MSA" Version="1.0" Policy="MBI_SSL"/>
+            </wuws:WindowsUpdateTicketsToken>
+          </o:Security>'''
+
+          cookie_xml = f'''<s:Envelope xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+            <s:Header><a:Action s:mustUnderstand="1">http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService/GetCookie</a:Action><a:MessageID>urn:uuid:11111111-1111-1111-1111-111111111111</a:MessageID><a:To s:mustUnderstand="1">{fe3}</a:To>{sec_hdr}</s:Header>
+            <s:Body><GetCookie xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService"><lastChange>2020-01-01T00:00:00Z</lastChange><currentTime>{created}</currentTime><protocolVersion>1.81</protocolVersion></GetCookie></s:Body>
+          </s:Envelope>'''
+          c_resp = post_soap(fe3, cookie_xml)
+          ed = re.search(r"<EncryptedData>(.*?)</EncryptedData>", c_resp).group(1)
+          ex = re.search(r"<Expiration>(.*?)</Expiration>", c_resp).group(1)
+
+          sync_xml = f'''<s:Envelope xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+            <s:Header><a:Action s:mustUnderstand="1">http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService/SyncUpdates</a:Action><a:MessageID>urn:uuid:22222222-2222-2222-2222-222222222222</a:MessageID><a:To s:mustUnderstand="1">{fe3}</a:To>{sec_hdr}</s:Header>
+            <s:Body><SyncUpdates xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService">
+              <cookie><Expiration>{ex}</Expiration><EncryptedData>{ed}</EncryptedData></cookie>
+              <parameters>
+                <ExpressQuery>false</ExpressQuery>
+                <InstalledNonLeafUpdateIDs><int>1</int><int>2</int><int>3</int><int>11</int><int>19</int><int>2359974</int><int>5169044</int><int>8788830</int><int>23110993</int><int>23110994</int><int>59830006</int><int>59830007</int><int>59830008</int><int>60484010</int><int>62450018</int><int>62450019</int><int>62450020</int><int>98959022</int><int>98959023</int><int>98959024</int><int>98959025</int><int>98959026</int><int>129905029</int><int>130040030</int><int>130040031</int><int>130040032</int><int>130040033</int><int>138372035</int><int>138372036</int><int>139536037</int><int>158941041</int><int>158941042</int><int>158941043</int><int>158941044</int></InstalledNonLeafUpdateIDs>
+                <SkipSoftwareSync>false</SkipSoftwareSync>
+                <NeedTwoGroupOutOfScopeUpdates>true</NeedTwoGroupOutOfScopeUpdates>
+                <FilterAppCategoryIds><CategoryIdentifier><Id>{wu_cat}</Id></CategoryIdentifier></FilterAppCategoryIds>
+                <TreatAppCategoryIdsAsInstalled>true</TreatAppCategoryIdsAsInstalled>
+                <AlsoPerformRegularSync>false</AlsoPerformRegularSync>
+                <ComputerSpec/>
+                <ExtendedUpdateInfoParameters><XmlUpdateFragmentTypes><XmlUpdateFragmentType>Extended</XmlUpdateFragmentType></XmlUpdateFragmentTypes><Locales><string>en-US</string></Locales></ExtendedUpdateInfoParameters>
+                <ClientPreferredLanguages><string>en-US</string></ClientPreferredLanguages>
+                <ProductsParameters><SyncCurrentVersionOnly>false</SyncCurrentVersionOnly><DeviceAttributes>E:BranchReadinessLevel=CBB&amp;CurrentBranch=rs4_release&amp;FlightRing=Retail&amp;OSArchitecture=AMD64&amp;OSVersion=10.0.22631.1&amp;DeviceFamily=Windows.Desktop</DeviceAttributes><CallerAttributes>E:Interactive=1&amp;IsSeeker=1&amp;Acquisition=1&amp;SheddingAware=1&amp;Id=Acquisition%3BMicrosoft.WindowsStore_8wekyb3d8bbwe&amp;</CallerAttributes><Products/></ProductsParameters>
+              </parameters>
+            </SyncUpdates></s:Body>
+          </s:Envelope>'''
+          s_resp = html.unescape(post_soap(fe3, sync_xml))
+
+          chosen = None
+          for blk in re.findall(r"<UpdateInfo>(.*?)</UpdateInfo>", s_resp, re.S):
+              mfn = re.search(r'PackageMoniker="(OpenAI\.Codex_([0-9.]+)_x64__[^"]+)"', blk)
+              mui = re.search(r'UpdateID="([0-9a-f-]+)"\s+RevisionNumber="(\d+)"', blk)
+              if mfn and mui:
+                  chosen = (mui.group(1), mui.group(2), mfn.group(2), mfn.group(1))
+                  break
+
+          if not chosen:
+              print("WARNING: Could not find x64 OpenAI.Codex package in Microsoft Store sync")
+              raise SystemExit(0)
+
+          uid, rev, ver, moniker = chosen
+          print(f"Found official Windows Codex: {moniker} (v{ver})")
+
+          ext_xml = f'''<s:Envelope xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+            <s:Header><a:Action s:mustUnderstand="1">http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService/GetExtendedUpdateInfo2</a:Action><a:MessageID>urn:uuid:33333333-3333-3333-3333-333333333333</a:MessageID><a:To s:mustUnderstand="1">{fe3_sec}</a:To>{sec_hdr}</s:Header>
+            <s:Body><GetExtendedUpdateInfo2 xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService">
+              <updateIDs><UpdateIdentity><UpdateID>{uid}</UpdateID><RevisionNumber>{rev}</RevisionNumber></UpdateIdentity></updateIDs>
+              <infoTypes><XmlUpdateFragmentType>FileUrl</XmlUpdateFragmentType></infoTypes>
+              <deviceAttributes>E:BranchReadinessLevel=CBB&amp;CurrentBranch=rs4_release&amp;FlightRing=Retail&amp;OSArchitecture=AMD64&amp;OSVersion=10.0.22631.1&amp;DeviceFamily=Windows.Desktop</deviceAttributes>
+            </GetExtendedUpdateInfo2></s:Body>
+          </s:Envelope>'''
+          e_resp = post_soap(fe3_sec, ext_xml)
+          urls = [html.unescape(u) for u in re.findall(r"<Url>(https?://[^<]+)</Url>", e_resp) if "tlu.dl.delivery.mp.microsoft.com" in u]
+          if not urls:
+              print("WARNING: No direct MSIX download URL returned")
+              raise SystemExit(0)
+
+          out_path = os.path.join("pkg-out", f"Codex-{ver}-windows-x64.msix")
+          print("Downloading official Windows MSIX to", out_path)
+          with urllib.request.urlopen(urls[0], timeout=600) as r, open(out_path, "wb") as f:
+              shutil.copyfileobj(r, f, length=1024 * 1024)
+          size_mb = os.path.getsize(out_path) / (1024 * 1024)
+          with open(out_path, "rb") as f:
+              magic = f.read(4)
+          if magic != b"PK\x03\x04" or size_mb < 50:
+              os.remove(out_path)
+              raise RuntimeError(f"Invalid MSIX file downloaded (magic={magic!r}, size={size_mb:.1f}MB)")
+          shutil.copy2(out_path, os.path.join("pkg-out", "ChatGPT-x64.msix"))
+          print(f"Verified official Windows MSIX: {out_path} ({size_mb:.1f} MB)")
+          WINPY
           fi
 
-          # 4. 更新 codex-manifest.json（保留历史版本，并标记最新版）
+          # 4. 更新 codex-manifest.json（R2 优先地址 + 服务器兜底地址，绝不写 GitHub 链接）
           python3 - <<'PY'
           import hashlib, json, os, time
 
@@ -84,14 +190,9 @@ jobs:
           except Exception:
               data = {"packages": []}
 
-          base_url = os.environ.get("R2_PUBLIC_URL", "").rstrip("/")
-          if base_url:
-              url_prefix = base_url + "/codex"
-              source_tag = "6606 高速镜像"
-          else:
-              repo = os.environ["GITHUB_REPOSITORY"]
-              url_prefix = f"https://github.com/{repo}/releases/download/codex-packages"
-              source_tag = "GitHub 官方镜像"
+          r2_base = (os.environ.get("R2_PUBLIC_URL") or "https://dl.6606.ai").rstrip("/")
+          url_prefix = r2_base + "/codex"
+          fallback_prefix = "https://www.6606.ai/downloads/codex"
 
           def sha256_file(path):
               h = hashlib.sha256()
@@ -100,7 +201,8 @@ jobs:
                       h.update(chunk)
               return h.hexdigest()
 
-          existing = data.get("packages", [])
+          # 过滤掉旧版可能残留的 github.com 条目
+          existing = [it for it in data.get("packages", []) if "github.com" not in (it.get("url") or "")]
           now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
 
           def upsert(version, platform, arch, filename, notes):
@@ -119,14 +221,15 @@ jobs:
                   "arch": arch,
                   "filename": filename,
                   "url": f"{url_prefix}/{filename}",
+                  "fallback_url": f"{fallback_prefix}/{filename}",
                   "sha256": digest,
                   "size_mb": size_mb,
                   "released_at": now,
                   "notes": notes,
                   "is_latest": True,
-                  "source_tag": source_tag,
+                  "source_tag": "R2 加速镜像",
               })
-              # 每个平台最多保留最近 5 个历史版本，避免仓库体积膨胀
+              # 每个平台最多保留最近 5 个版本
               kept, counts = [], {}
               for it in filtered:
                   k = (it.get("platform"), it.get("arch"))
@@ -135,25 +238,25 @@ jobs:
                       kept.append(it)
               existing[:] = kept
 
-          for fn in os.listdir(out_dir):
+          for fn in sorted(os.listdir(out_dir)):
               if fn.endswith("-macos-arm64.dmg"):
                   ver = fn.removeprefix("Codex-").removesuffix("-macos-arm64.dmg")
-                  upsert(ver, "darwin", "arm64", fn, "Apple Silicon (M1/M2/M3/M4) 官方原版安装包")
+                  upsert(ver, "darwin", "arm64", fn, "Apple Silicon (M1/M2/M3/M4) 官方原版安装包，优先 R2 下载")
               elif fn.endswith("-macos-amd64.dmg"):
                   ver = fn.removeprefix("Codex-").removesuffix("-macos-amd64.dmg")
-                  upsert(ver, "darwin", "amd64", fn, "Intel Mac 官方原版安装包")
+                  upsert(ver, "darwin", "amd64", fn, "Intel Mac 官方原版安装包，优先 R2 下载")
               elif fn.endswith("-windows-x64.msix"):
                   ver = fn.removeprefix("Codex-").removesuffix("-windows-x64.msix")
-                  upsert(ver, "windows", "amd64", fn, "Windows x64 官方原版离线安装包")
+                  upsert(ver, "windows", "amd64", fn, "Windows x64 微软商店官方签名原版离线包，优先 R2 下载")
 
           data["updated_at"] = now
           data["packages"] = existing
           with open(manifest_path, "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False, indent=2)
-          print("Updated manifest with", len(existing), "packages")
+          print("Updated manifest with", len(existing), "R2-hosted packages")
           PY
 
-      - name: Upload to Cloudflare R2 (when R2 secrets configured)
+      - name: Upload official packages & manifest to Cloudflare R2
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -161,24 +264,18 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
           if [ -z "${R2_BUCKET}" ] || [ -z "${AWS_ACCESS_KEY_ID}" ] || [ -z "${R2_ENDPOINT}" ]; then
-            echo "未配置 R2 Secrets，跳过 R2 上传（已同步至 GitHub Release codex-packages）"
-            exit 0
+            echo "ERROR: Missing R2 Secrets (R2_BUCKET / R2_ACCESS_KEY_ID / R2_ENDPOINT)"
+            exit 1
           fi
           brew install awscli >/dev/null 2>&1 || true
-          for f in pkg-out/Codex-*.dmg pkg-out/Codex-*.msix pkg-out/codex-manifest.json; do
+          for f in pkg-out/Codex-*.dmg pkg-out/Codex-*.msix pkg-out/ChatGPT-x64.msix pkg-out/codex-manifest.json; do
             [ -f "$f" ] || continue
-            aws s3 cp "$f" "s3://${R2_BUCKET}/codex/$(basename "$f")" --endpoint-url "${R2_ENDPOINT}"
+            name="$(basename "$f")"
+            echo "Uploading ${name} to s3://${R2_BUCKET}/codex/${name} ..."
+            if [ "${name}" = "codex-manifest.json" ]; then
+              aws s3 cp "$f" "s3://${R2_BUCKET}/codex/${name}" --endpoint-url "${R2_ENDPOINT}" --content-type "application/json" --cache-control "no-cache, max-age=60"
+            else
+              aws s3 cp "$f" "s3://${R2_BUCKET}/codex/${name}" --endpoint-url "${R2_ENDPOINT}" --cache-control "public, max-age=86400"
+            fi
           done
-
-      - name: Publish/Update GitHub Release codex-packages
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if ! gh release view codex-packages >/dev/null 2>&1; then
-            gh release create codex-packages --title "Codex 官方原版安装包自动镜像" --notes "由定时任务自动从 OpenAI 官方拉取并同步的版本库（含 codex-manifest.json）。" --latest=false --prerelease=false
-          fi
-          gh release upload codex-packages pkg-out/codex-manifest.json --clobber
-          for f in pkg-out/Codex-*.dmg pkg-out/Codex-*.msix; do
-            [ -f "$f" ] || continue
-            gh release upload codex-packages "$f" --clobber
-          done
+          echo "All official Codex packages synced to R2 successfully!"

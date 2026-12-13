@@ -18,7 +18,6 @@ import {
   MessageSquareCode,
   Package,
   Play,
-  Power,
   RefreshCw,
   RotateCw,
   Settings,
@@ -206,7 +205,7 @@ export default function App() {
         tab: "home",
         title: "第 6 步：启动 / 重启 Codex，开始使用！",
         description:
-          "配置生效后，直接点「启动 Codex」或「重启 Codex」就能打开用了！左下角还随时放着中转站官网、文档和线路一键复制快捷键，关闭窗口会自动最小化在后台随时待命。",
+          "配置生效后，直接点「启动 Codex」或「重启 Codex」就能打开用了！左下角还随时放着中转站官网、文档和线路一键复制快捷键；点右上角关闭会自动收起到桌面右下角系统托盘待命。",
       },
     ],
     [brand]
@@ -450,7 +449,7 @@ export default function App() {
   const isLauncherEdition = site.edition === "agent";
   const platformName = dash.platform === "darwin" ? "macOS" : "Windows";
   const adminBadgeLabel = isLauncherEdition ? "站长管理员" : "Root 管理员";
-  const appTitle = isLauncherEdition ? `${brand} · Codex 启动器` : "6606 Codex 管家";
+  const appTitle = isLauncherEdition ? `${brand} · Codex 启动器` : "6606.ai Codex 管家";
   const minimizeOnClose = cfg.minimize_on_close !== false;
 
   // Codex 启动器版若尚未配置 site.json 域名，展示极简的一行域名配置页（零“代理商”字眼）
@@ -699,10 +698,10 @@ export default function App() {
           </div>
           <div style={{ minWidth: 0 }}>
             <div className="brand-title" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {isLauncherEdition ? `${brand}` : "6606 Codex 管家"}
+              {isLauncherEdition ? `${brand}` : "6606.ai Codex 管家"}
             </div>
             <div className="brand-sub">
-              {isLauncherEdition ? `Codex 启动器 · ${platformName}` : `创无界专版 · ${platformName}`}
+              {isLauncherEdition ? `Codex 启动器 · ${platformName}` : platformName}
             </div>
             {isAdmin && (
               <div className="root-pill">
@@ -782,13 +781,6 @@ export default function App() {
           <div style={{ marginTop: 3 }}>
             接入状态：{setupReady ? "🟢 已就绪" : "🟡 待配置"}
           </div>
-          <button
-            className="quit-btn"
-            title="点右上角 × 默认最小化不退出；点这里彻底退出后台进程"
-            onClick={() => api.quitApp()}
-          >
-            <Power size={12} /> 彻底退出程序
-          </button>
         </div>
       </aside>
 
@@ -847,7 +839,7 @@ export default function App() {
                 <Download size={15} style={{ verticalAlign: "-2px", marginRight: 6 }} />
                 {dlProgress.status === "launching"
                   ? "下载完成！正在为您自动打开官方 Codex 安装窗口..."
-                  : "下载 Codex 中....."}
+                  : dlProgress.message || "下载 Codex 中....."}
               </strong>
               <span style={{ fontSize: 12.5, color: "#1e40af", fontWeight: 600 }}>
                 {dlProgress.percent > 0 ? `${dlProgress.percent.toFixed(1)}%` : "连接中..."}
@@ -1550,16 +1542,16 @@ export default function App() {
               </div>
             </div>
 
-            {/* 窗口最小化 + 开机自启 + 版本下载 */}
+            {/* 窗口收起托盘 + 开机自启 */}
             <div className="card">
               <div className="card-title">软件运行与开机自启</div>
-              <p className="card-sub">默认点击右上角关闭按钮时最小化到任务栏保持待命，不直接结束进程。</p>
+              <p className="card-sub">默认点击右上角关闭按钮时收起到桌面右下角系统托盘，开机自动启动也默认处于开启状态。</p>
 
               <div className="toggle-row">
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>关闭窗口时自动最小化（不关闭进程）</div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>关闭窗口时收起到右下角系统托盘（不关闭进程）</div>
                   <div style={{ fontSize: 12, color: "#64748b" }}>
-                    开启后点右上角 × 会缩到任务栏；真正要关闭程序请点左侧最底部的「彻底退出程序」。
+                    开启后点右上角 × 会隐藏到桌面右下角系统托盘（不占下方任务栏）；点击托盘图标可随时恢复，右键托盘图标可退出程序。
                   </div>
                 </div>
                 <button
@@ -1579,9 +1571,9 @@ export default function App() {
 
               <div className="toggle-row" style={{ marginBottom: 0 }}>
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>开机自动启动</div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>开机自动启动（默认开启）</div>
                   <div style={{ fontSize: 12, color: "#64748b" }}>
-                    电脑开机后自动静默启动并最小化到任务栏，无需每次手动打开（无需管理员权限）。
+                    电脑开机后自动静默启动并收起到桌面右下角系统托盘，不占任务栏也不打扰使用（无需管理员权限）。
                   </div>
                 </div>
                 <button
@@ -1689,17 +1681,17 @@ export default function App() {
                   )}
 
                   <div className="field">
-                    <label>Codex 官方包版本清单 JSON 地址（定时工作流自动更新，留空默认读 GitHub Release 清单）</label>
+                    <label>Codex 官方包版本清单 JSON 地址（留空默认优先读 R2 加速桶，连不上自动切服务器）</label>
                     <input
                       className="input"
-                      placeholder="例如 https://cdn.6606.ai/codex/codex-manifest.json"
+                      placeholder="默认 https://dl.6606.ai/codex/codex-manifest.json"
                       value={manifestURL}
                       onChange={(e) => setManifestURL(e.target.value)}
                     />
                   </div>
 
                   <div className="field">
-                    <label>备用单文件离线包下载地址（留空走默认地址）</label>
+                    <label>服务器兜底离线包下载地址（R2 无法下载时自动切换到此地址）</label>
                     <input
                       className="input"
                       placeholder={`例如 ${site.site_url}/downloads/codex/ChatGPT-x64.msix`}
@@ -1815,7 +1807,7 @@ export default function App() {
                 {codex.installed ? `已安装官方原版 v${codex.version}` : "尚未安装 Codex"}
               </strong>
               <span style={{ color: "#64748b", marginLeft: 8 }}>
-                （系统：{platformName} · 安装包下载到本软件目录后会自动打开安装窗口）
+                （系统：{platformName} · 优先 R2 加速下载，异常自动切服务器，下完自动打开安装）
               </span>
             </div>
 

@@ -24,6 +24,6 @@ wails build -clean -platform "darwin/$ARCH" -s -trimpath -ldflags="-s -w"
 APP_PATH="$ROOT/build/bin/6606Codex.app"
 DMG_PATH="$ROOT/build/6606Codex-macos-${ARCH}.dmg"
 rm -f "$DMG_PATH"
-hdiutil create -volname "6606 Codex 专属管家" -srcfolder "$APP_PATH" -ov -format UDZO "$DMG_PATH"
+hdiutil create -volname "6606.ai Codex 管家" -srcfolder "$APP_PATH" -ov -format UDZO "$DMG_PATH"
 
 echo "打包完成: $DMG_PATH"

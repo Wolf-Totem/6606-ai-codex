@@ -19,6 +19,7 @@ import (
 	"github.com/6606ai/6606codex/internal/lockpolicy"
 	"github.com/6606ai/6606codex/internal/mcpserver"
 	"github.com/6606ai/6606codex/internal/secret"
+	"github.com/6606ai/6606codex/internal/tray"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -31,6 +32,8 @@ type App struct {
 	agentInitError string
 	autoStarted    bool
 	allowQuit      bool
+	tray           tray.Controller
+	trayNotified   bool
 }
 
 func NewApp(edition config.Edition, autoStarted bool) *App {
@@ -56,28 +59,101 @@ func (a *App) startup(ctx context.Context) {
 	if a.edition == config.EditionAgent {
 		a.loadAndSyncAgentProfile(ctx)
 	}
+
+	// 开机自启默认开启：首次运行自动写入开机启动项；若用户后续在设置里手动关闭，则尊重用户选择不再重开
+	if cfg, err := config.Load(); err == nil {
+		if !cfg.AutoStartInitialized {
+			if autostart.SetEnabled(true) == nil {
+				on := true
+				cfg.AutoStartInitialized = true
+				cfg.AutoStartEnabled = &on
+				_ = config.Save(cfg)
+			}
+		} else if cfg.AutoStartEnabled == nil || *cfg.AutoStartEnabled {
+			// 用户未关闭开机自启时，顺手刷新一下当前 exe 路径，防止移动目录后失效
+			_ = autostart.SetEnabled(true)
+		}
+	}
+
+	tooltip := "6606.ai Codex 管家"
+	if a.edition == config.EditionAgent {
+		prof := config.GetActiveProfile()
+		if prof.AgentConfigured && prof.BrandName != "" {
+			tooltip = prof.BrandName + " Codex 启动器"
+		} else {
+			tooltip = "Codex 启动器"
+		}
+	}
+	a.tray = tray.Start(tray.Callbacks{
+		Tooltip: tooltip,
+		OnShow: func() {
+			a.ShowWindow()
+		},
+		OnLaunchCodex: func() {
+			_, _ = a.LaunchCodex()
+		},
+		OnRestartCodex: func() {
+			_, _ = a.RestartCodex()
+		},
+		OnQuit: func() {
+			a.QuitApp()
+		},
+	})
+
 	if a.autoStarted {
-		// 开机自启时默认最小化到任务栏，不打扰桌面操作
-		wailsRuntime.WindowMinimise(ctx)
+		// 开机自启时默认隐藏到右下角系统托盘，不占用下方任务栏也不打扰桌面操作
+		if a.tray != nil && a.tray.Supported() {
+			wailsRuntime.WindowHide(ctx)
+		} else {
+			wailsRuntime.WindowMinimise(ctx)
+		}
 	}
 }
 
-// beforeClose 当用户点窗口右上角 × 时，若开启了「关闭时自动最小化」且未点彻底退出，则拦截关闭并自动最小化。
+func (a *App) shutdown(ctx context.Context) {
+	if a.tray != nil {
+		a.tray.Stop()
+	}
+}
+
+// ShowWindow 从右下角系统托盘恢复并置顶主窗口。
+func (a *App) ShowWindow() {
+	if a.ctx == nil {
+		return
+	}
+	wailsRuntime.WindowShow(a.ctx)
+	wailsRuntime.WindowUnminimise(a.ctx)
+	wailsRuntime.WindowSetAlwaysOnTop(a.ctx, true)
+	wailsRuntime.WindowSetAlwaysOnTop(a.ctx, false)
+}
+
+// beforeClose 当用户点窗口右上角 × 时，若开启了「关闭时收起到右下角系统托盘」，则隐藏窗口而非退出进程。
 func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 	if a.allowQuit {
 		return false
 	}
 	cfg, _ := config.Load()
 	if cfg.MinimizeOnClose == nil || *cfg.MinimizeOnClose {
-		wailsRuntime.WindowMinimise(ctx)
+		wailsRuntime.WindowHide(ctx)
+		if !a.trayNotified && a.tray != nil && a.tray.Supported() {
+			a.trayNotified = true
+			title := "6606.ai Codex 管家"
+			if a.edition == config.EditionAgent {
+				title = "Codex 启动器"
+			}
+			a.tray.ShowBalloon(title, "已收起到桌面右下角系统托盘，点击托盘图标随时恢复，右键图标可退出。")
+		}
 		return true
 	}
 	return false
 }
 
-// QuitApp 供界面「彻底退出程序」按钮调用，正常结束进程。
+// QuitApp 供右下角系统托盘右键菜单调用，正常清理托盘并结束进程。
 func (a *App) QuitApp() {
 	a.allowQuit = true
+	if a.tray != nil {
+		a.tray.Stop()
+	}
 	if a.ctx != nil {
 		wailsRuntime.Quit(a.ctx)
 	}
@@ -539,7 +615,7 @@ func (a *App) SetMinimizeOnClose(enabled bool) (*ActionResult, error) {
 	if err := config.Save(cfg); err != nil {
 		return nil, err
 	}
-	msg := "已开启「点击关闭按钮自动最小化（不退出进程）」。如需彻底关闭请点左侧底部「退出程序」。"
+	msg := "已开启「点击关闭按钮自动收起到右下角系统托盘」。点击右下角托盘图标即可恢复，右键托盘图标可退出程序。"
 	if !enabled {
 		msg = "已设为「点击关闭按钮直接退出程序」。"
 	}
@@ -554,7 +630,13 @@ func (a *App) SetAutoStart(enabled bool) (*ActionResult, error) {
 	if err := autostart.SetEnabled(enabled); err != nil {
 		return nil, err
 	}
-	msg := "已开启开机自动启动（开机后将自动最小化到任务栏，不打扰使用）。"
+	if cfg, err := config.Load(); err == nil {
+		v := enabled
+		cfg.AutoStartInitialized = true
+		cfg.AutoStartEnabled = &v
+		_ = config.Save(cfg)
+	}
+	msg := "已开启开机自动启动（开机后自动隐藏在右下角系统托盘，不打扰使用）。"
 	if !enabled {
 		msg = "已关闭开机自动启动。"
 	}
@@ -680,7 +762,7 @@ func (a *App) FetchCodexVersions() installer.CodexManifest {
 	return installer.FetchAvailableVersions(a.bgCtx(), cfg.ManifestURL, cfg.OfflineDownloadURL)
 }
 
-// DownloadCodexVersion 按用户选定的版本 URL 下载官方安装包到当前目录，下载完后自动打开安装窗口。
+// DownloadCodexVersion 优先从 R2 加速地址下载官方安装包到当前目录；如连不上或下载超时，自动切换到服务器兜底地址继续下载。
 func (a *App) DownloadCodexVersion(rawURL, filename string) (*ActionResult, error) {
 	ctx := a.bgCtx()
 	rawURL = strings.TrimSpace(rawURL)
@@ -695,13 +777,21 @@ func (a *App) DownloadCodexVersion(rawURL, filename string) (*ActionResult, erro
 	if strings.HasPrefix(rawURL, "local://") {
 		pkgPath = strings.TrimPrefix(rawURL, "local://")
 	} else {
+		cfg, _ := config.Load()
 		if rawURL == "" {
-			cfg, _ := config.Load()
 			rawURL = installer.DefaultDownloadURL(cfg.OfflineDownloadURL)
 		}
 		dstPath := installer.TargetOfflineSavePath()
-		if fn := strings.TrimSpace(filename); fn != "" && !strings.ContainsAny(fn, `/\`) {
-			dstPath = filepath.Join(filepath.Dir(dstPath), fn)
+		cleanFn := strings.TrimSpace(filename)
+		if cleanFn != "" && !strings.ContainsAny(cleanFn, `/\`) {
+			dstPath = filepath.Join(filepath.Dir(dstPath), cleanFn)
+		} else {
+			cleanFn = filepath.Base(dstPath)
+		}
+
+		fallbackURL := installer.ServerFallbackURLForFilename(cleanFn)
+		if u := strings.TrimSpace(cfg.OfflineDownloadURL); u != "" && !strings.EqualFold(u, rawURL) {
+			fallbackURL = u
 		}
 
 		// 若当前目录已经存在同名完整包（> 10MB），直接复用打开，避免重复下载
@@ -712,9 +802,9 @@ func (a *App) DownloadCodexVersion(rawURL, filename string) (*ActionResult, erro
 				Status:   "downloading",
 				Percent:  0,
 				FilePath: dstPath,
-				Message:  "下载 Codex 中.....",
+				Message:  "下载 Codex 中.....（优先 R2 加速节点）",
 			})
-			if err := installer.DownloadFileWithProgress(ctx, rawURL, dstPath, emitProgress); err != nil {
+			if err := installer.DownloadFileWithFallback(ctx, rawURL, fallbackURL, dstPath, emitProgress); err != nil {
 				emitProgress(installer.DownloadProgress{Status: "error", Message: err.Error()})
 				return nil, err
 			}

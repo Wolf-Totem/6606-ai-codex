@@ -13,17 +13,23 @@ import (
 )
 
 const (
-	SiteURL            = "https://www.6606.ai"
-	DocsURL            = "https://docs.6606.ai"
-	MainAPIBaseURL     = "https://api.6606.ai"
-	CFAPIBaseURL       = "https://cf.6606.ai"
-	ProviderID         = "cwj6606"
-	ProviderDisplay    = "创无界 6606"
-	MCPServerName      = "cwj6606_media"
-	DefaultWinCodexURL  = "https://www.6606.ai/downloads/codex/ChatGPT-x64.msix"
-	DefaultMacArm64URL  = "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg"
-	DefaultMacAmd64URL  = "https://persistent.oaistatic.com/codex-app-prod/Codex-latest-x64.dmg"
-	DefaultManifestURL  = "https://github.com/Wolf-Totem/6606-ai-codex/releases/download/codex-packages/codex-manifest.json"
+	SiteURL             = "https://www.6606.ai"
+	DocsURL             = "https://docs.6606.ai"
+	MainAPIBaseURL      = "https://api.6606.ai"
+	CFAPIBaseURL        = "https://cf.6606.ai"
+	ProviderID          = "cwj6606"
+	ProviderDisplay     = "6606.ai"
+	MCPServerName       = "cwj6606_media"
+	R2CodexBaseURL      = "https://dl.6606.ai/codex"
+	ServerCodexBaseURL  = "https://www.6606.ai/downloads/codex"
+	DefaultManifestURL  = R2CodexBaseURL + "/codex-manifest.json"
+	FallbackManifestURL = ServerCodexBaseURL + "/codex-manifest.json"
+	DefaultWinCodexURL  = R2CodexBaseURL + "/ChatGPT-x64.msix"
+	FallbackWinCodexURL = ServerCodexBaseURL + "/ChatGPT-x64.msix"
+	DefaultMacArm64URL  = R2CodexBaseURL + "/Codex-arm64.dmg"
+	FallbackMacArm64URL = ServerCodexBaseURL + "/Codex-arm64.dmg"
+	DefaultMacAmd64URL  = R2CodexBaseURL + "/Codex-amd64.dmg"
+	FallbackMacAmd64URL = ServerCodexBaseURL + "/Codex-amd64.dmg"
 )
 
 type Edition string
@@ -216,7 +222,7 @@ func BuildAgentProfile(domainRaw, cfgPath, customOfflineURL string) (RuntimeProf
 			{ID: "primary", Name: "专属接口主线", URL: siteURL, Description: siteURL},
 		},
 		DefaultOfflineURLs: map[string]string{
-			"windows":      siteURL + "/downloads/codex/ChatGPT-x64.msix",
+			"windows":      DefaultWinCodexURL,
 			"darwin_arm64": DefaultMacArm64URL,
 			"darwin_amd64": DefaultMacAmd64URL,
 		},
@@ -335,9 +341,11 @@ type AppConfig struct {
 	UserID              int              `json:"user_id"`
 	DefaultChatModel    string           `json:"default_chat_model"`
 	DefaultReasoning    string           `json:"default_reasoning"`
-	AutoSyncModels      bool             `json:"auto_sync_models"`
-	MinimizeOnClose     *bool            `json:"minimize_on_close,omitempty"` // 默认 true：点右上角 × 自动最小化不退出
-	GuideDismissed      bool             `json:"guide_dismissed"`
+	AutoSyncModels       bool          `json:"auto_sync_models"`
+	MinimizeOnClose      *bool         `json:"minimize_on_close,omitempty"`      // 默认 true：点右上角 × 自动收起到右下角系统托盘
+	AutoStartInitialized bool          `json:"auto_start_initialized,omitempty"` // 首次启动时自动默认开启开机自启
+	AutoStartEnabled     *bool         `json:"auto_start_enabled,omitempty"`
+	GuideDismissed       bool          `json:"guide_dismissed"`
 	TourCompleted       bool             `json:"tour_completed"`
 	RemoteCatalogURL    string           `json:"remote_catalog_url"`
 	OfflineDownloadURL  string           `json:"offline_download_url"`
