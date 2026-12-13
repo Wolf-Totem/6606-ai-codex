@@ -1,0 +1,183 @@
+export interface RoleSlot {
+  configured: boolean;
+  masked_key: string;
+  group_name: string;
+  token_name: string;
+  model_count: number;
+  models: string[];
+  updated_at: string;
+}
+
+export interface MediaSettings {
+  image_mode: "ask" | "default";
+  default_image_model: string;
+  default_image_size: string;
+  default_image_quality: string;
+  video_mode: "ask" | "default";
+  default_video_model: string;
+  default_video_aspect: string;
+  default_video_resolution: string;
+  default_video_seconds: number;
+  output_dir: string;
+}
+
+export interface AppConfig {
+  version: number;
+  route: "main" | "cf";
+  username: string;
+  user_id: number;
+  default_chat_model: string;
+  default_reasoning: string;
+  auto_sync_models: boolean;
+  remote_catalog_url: string;
+  offline_download_url: string;
+  chat: RoleSlot;
+  image: RoleSlot;
+  video: RoleSlot;
+  media: MediaSettings;
+  last_catalog_sync_at: string;
+  last_catalog_source: string;
+  last_catalog_model_count: number;
+}
+
+export interface CodexStatus {
+  installed: boolean;
+  version: string;
+  install_path: string;
+  codex_cli_path: string;
+  running: boolean;
+  offline_package_path: string;
+  platform: string;
+}
+
+export interface LockStatus {
+  system_locked: boolean;
+  locked_base_url: string;
+  auth_helper_ready: boolean;
+  mcp_binary_ready: boolean;
+  mcp_registered: boolean;
+  skill_installed: boolean;
+  catalog_exists: boolean;
+  catalog_writable: boolean;
+  user_config_tampered: boolean;
+  user_config_provider: string;
+  foreign_system_lock: boolean;
+  requirements_path: string;
+  catalog_path: string;
+}
+
+export interface DashboardState {
+  config: AppConfig;
+  codex: CodexStatus;
+  lock: LockStatus;
+  logged_in: boolean;
+  platform: string;
+}
+
+export interface ActionResult {
+  success: boolean;
+  message: string;
+  dashboard: DashboardState;
+}
+
+export interface LoginResult {
+  need_2fa: boolean;
+  temp_token?: string;
+  user: {
+    id: number;
+    username: string;
+    display_name: string;
+    group: string;
+  };
+}
+
+export interface GroupItem {
+  name: string;
+  desc: string;
+  ratio_text: string;
+  ratio_num: number;
+  has_numeric_ratio: boolean;
+  billing_currency: string;
+  recommended_chat: boolean;
+}
+
+declare global {
+  interface Window {
+    go?: {
+      main?: {
+        App?: {
+          GetDashboard(): Promise<DashboardState>;
+          Login6606(username: string, password: string): Promise<LoginResult>;
+          Verify2FA6606(code: string): Promise<LoginResult>;
+          FetchGroups6606(): Promise<GroupItem[]>;
+          AutoBindGroupKey(role: string, groupName: string): Promise<ActionResult>;
+          SaveManualKey(role: string, rawKey: string, groupLabel: string): Promise<ActionResult>;
+          ClearRoleKey(role: string): Promise<ActionResult>;
+          SetRoute(route: string): Promise<ActionResult>;
+          SaveMediaPreferences(media: MediaSettings): Promise<ActionResult>;
+          SaveAdvancedSettings(
+            defaultChatModel: string,
+            defaultReasoning: string,
+            autoSync: boolean,
+            remoteCatalogURL: string,
+            offlineDownloadURL: string
+          ): Promise<ActionResult>;
+          PickOfflinePackageFile(): Promise<string>;
+          PickOutputDirectory(): Promise<string>;
+          InstallOfficialCodex(explicitPath: string): Promise<ActionResult>;
+          OpenOfficialDownload(): Promise<void>;
+          StopCodex(): Promise<ActionResult>;
+          SyncChatModelsNow(): Promise<ActionResult>;
+          ApplyLockAndActivate(offlinePkgPath: string): Promise<ActionResult>;
+          RepairUserMCP(): Promise<ActionResult>;
+          UnlockSystemPolicy(): Promise<ActionResult>;
+          LaunchCodex(): Promise<ActionResult>;
+        };
+      };
+    };
+  }
+}
+
+function backend() {
+  const app = window.go?.main?.App;
+  if (!app) {
+    throw new Error("未连接到本地管家服务，请通过 6606 Codex 专属管家程序打开。");
+  }
+  return app;
+}
+
+export const api = {
+  getDashboard: () => backend().GetDashboard(),
+  login6606: (u: string, p: string) => backend().Login6606(u, p),
+  verify2FA6606: (code: string) => backend().Verify2FA6606(code),
+  fetchGroups6606: () => backend().FetchGroups6606(),
+  autoBindGroupKey: (role: string, groupName: string) => backend().AutoBindGroupKey(role, groupName),
+  saveManualKey: (role: string, rawKey: string, label: string) => backend().SaveManualKey(role, rawKey, label),
+  clearRoleKey: (role: string) => backend().ClearRoleKey(role),
+  setRoute: (route: string) => backend().SetRoute(route),
+  saveMediaPreferences: (media: MediaSettings) => backend().SaveMediaPreferences(media),
+  saveAdvancedSettings: (
+    defaultChatModel: string,
+    defaultReasoning: string,
+    autoSync: boolean,
+    remoteCatalogURL: string,
+    offlineDownloadURL: string
+  ) =>
+    backend().SaveAdvancedSettings(
+      defaultChatModel,
+      defaultReasoning,
+      autoSync,
+      remoteCatalogURL,
+      offlineDownloadURL
+    ),
+  pickOfflinePackageFile: () => backend().PickOfflinePackageFile(),
+  pickOutputDirectory: () => backend().PickOutputDirectory(),
+  installOfficialCodex: (path: string) => backend().InstallOfficialCodex(path),
+  openOfficialDownload: () => backend().OpenOfficialDownload(),
+  stopCodex: () => backend().StopCodex(),
+  syncChatModelsNow: () => backend().SyncChatModelsNow(),
+  applyLockAndActivate: (path: string) => backend().ApplyLockAndActivate(path),
+  repairUserMCP: () => backend().RepairUserMCP(),
+  unlockSystemPolicy: () => backend().UnlockSystemPolicy(),
+  launchCodex: () => backend().LaunchCodex(),
+};

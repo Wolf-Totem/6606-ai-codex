@@ -1,0 +1,59 @@
+name: Build 6606 Codex Manager (Win + macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
+      - name: Build Windows x64 Single EXE
+        shell: pwsh
+        run: .\scripts\build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 6606Codex-windows-x64
+          path: build/bin/6606Codex.exe
+
+  build-macos:
+    strategy:
+      matrix:
+        arch: [arm64, amd64]
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
+      - name: Build macOS DMG (${{ matrix.arch }})
+        run: |
+          export PATH="$HOME/go/bin:$PATH"
+          chmod +x scripts/build-macos.sh
+          ./scripts/build-macos.sh "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 6606Codex-macos-${{ matrix.arch }}
+          path: build/bin/6606Codex-macos-${{ matrix.arch }}.dmg

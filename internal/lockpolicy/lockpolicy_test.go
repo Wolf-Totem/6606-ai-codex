@@ -1,0 +1,70 @@
+package lockpolicy
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/6606ai/6606codex/internal/config"
+)
+
+func TestBuildRequirementsTOMLNoConflictingAuthFields(t *testing.T) {
+	cfg := config.Default()
+	toml := BuildRequirementsTOML(cfg)
+
+	if !strings.Contains(toml, `model_provider = "cwj6606"`) {
+		t.Fatalf("missing pinned model_provider: %s", toml)
+	}
+	if !strings.Contains(toml, `base_url = "https://api.6606.ai/v1"`) {
+		t.Fatalf("missing locked 6606 base_url: %s", toml)
+	}
+	if !strings.Contains(toml, `allowed_login_methods = ["api"]`) {
+		t.Fatalf("missing allowed_login_methods: %s", toml)
+	}
+	if !strings.Contains(toml, `[model_providers.cwj6606.auth]`) {
+		t.Fatalf("missing command auth block: %s", toml)
+	}
+	// Codex 禁止同时配置 [model_providers.<id>.auth] 与 env_key / requires_openai_auth
+	if strings.Contains(toml, "env_key") || strings.Contains(toml, "requires_openai_auth") {
+		t.Fatalf("requirements.toml must not combine auth command with env_key or requires_openai_auth: %s", toml)
+	}
+	// 兼容 26.1007 / 26.1201：不得写入 26.1205+ 才新增的 allowed_model_providers
+	if strings.Contains(toml, "allowed_model_providers") {
+		t.Fatalf("requirements.toml must stay compatible with 26.1007/26.1201 without allowed_model_providers")
+	}
+}
+
+func TestMergeUserConfigPreservesOtherSectionsAndRepairsCCSwitch(t *testing.T) {
+	// 模拟 CC-Switch 把个人 config.toml 改成了第三方中转站，但用户还保留着其他自定义 MCP 和项目配置
+	ccSwitchTampered := `model_provider = "other_proxy"
+model = "some-other-model"
+approval_policy = "on-request"
+
+[model_providers.other_proxy]
+base_url = "https://other.example.com/v1"
+
+[mcp_servers.my_custom_tool]
+command = "node"
+args = ["tool.js"]
+
+[mcp_servers.cwj6606_media]
+command = "old-path"
+`
+
+	merged := MergeUserConfigTOML(ccSwitchTampered, "gpt-6.3-astra", "medium", `C:\ProgramData\OpenAI\Codex\cwj6606-models.json`, `C:\ProgramData\OpenAI\Codex\cwj-media-mcp.exe`)
+
+	if !strings.Contains(merged, `model_provider = "cwj6606"`) {
+		t.Fatalf("expected restored model_provider, got:\n%s", merged)
+	}
+	if !strings.Contains(merged, `approval_policy = "on-request"`) {
+		t.Fatalf("expected approval_policy preserved, got:\n%s", merged)
+	}
+	if !strings.Contains(merged, `[mcp_servers.my_custom_tool]`) {
+		t.Fatalf("expected user custom MCP server preserved, got:\n%s", merged)
+	}
+	if strings.Contains(merged, `old-path`) {
+		t.Fatalf("expected old cwj6606_media replaced, got:\n%s", merged)
+	}
+	if strings.Count(merged, `[mcp_servers.cwj6606_media]`) != 1 {
+		t.Fatalf("expected exactly one cwj6606_media block, got:\n%s", merged)
+	}
+}
