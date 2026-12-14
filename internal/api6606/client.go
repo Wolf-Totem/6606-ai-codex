@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/6606ai/6606codex/internal/config"
+	"github.com/6606ai/6606codex/internal/secret"
 )
 
 type UserInfo struct {
@@ -308,6 +309,121 @@ func (c *Client) Verify2FA(ctx context.Context, code string) (*LoginResult, erro
 	}
 	c.User = &resp.Data
 	return &LoginResult{User: resp.Data}, nil
+}
+
+// ExportCookies 导出当前站点登录会话 Cookie 供加密落盘。
+func (c *Client) ExportCookies() []secret.SavedCookie {
+	if c == nil || c.HTTP == nil || c.HTTP.Jar == nil {
+		return nil
+	}
+	u, err := url.Parse(c.SiteURL)
+	if err != nil {
+		return nil
+	}
+	cookies := c.HTTP.Jar.Cookies(u)
+	out := make([]secret.SavedCookie, 0, len(cookies))
+	for _, ck := range cookies {
+		if strings.TrimSpace(ck.Name) == "" {
+			continue
+		}
+		out = append(out, secret.SavedCookie{
+			Name:   ck.Name,
+			Value:  ck.Value,
+			Path:   ck.Path,
+			Domain: ck.Domain,
+		})
+	}
+	return out
+}
+
+// ImportCookies 将加密保存的会话 Cookie 恢复到当前客户端。
+func (c *Client) ImportCookies(saved []secret.SavedCookie, userID int) {
+	if c == nil || c.HTTP == nil || c.HTTP.Jar == nil || len(saved) == 0 {
+		return
+	}
+	u, err := url.Parse(c.SiteURL)
+	if err != nil {
+		return
+	}
+	httpCookies := make([]*http.Cookie, 0, len(saved))
+	for _, s := range saved {
+		if strings.TrimSpace(s.Name) == "" {
+			continue
+		}
+		p := s.Path
+		if p == "" {
+			p = "/"
+		}
+		httpCookies = append(httpCookies, &http.Cookie{
+			Name:   s.Name,
+			Value:  s.Value,
+			Path:   p,
+			Domain: s.Domain,
+		})
+	}
+	c.HTTP.Jar.SetCookies(u, httpCookies)
+	if userID > 0 {
+		c.User = &UserInfo{ID: userID}
+	}
+}
+
+// GetSelf 使用已恢复的会话 Cookie 请求 /api/user/self，验证登录态是否仍然有效并刷新用户与管理员权限信息。
+func (c *Client) GetSelf(ctx context.Context) (*UserInfo, error) {
+	data, status, err := c.doJSON(ctx, http.MethodGet, c.SiteURL+"/api/user/self", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		c.User = nil
+		return nil, errors.New("登录会话已过期")
+	}
+	var resp struct {
+		Success bool     `json:"success"`
+		Message string   `json:"message"`
+		Data    UserInfo `json:"data"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		c.User = nil
+		return nil, fmt.Errorf("解析用户信息失败（HTTP %d）", status)
+	}
+	if !resp.Success || resp.Data.ID <= 0 {
+		c.User = nil
+		return nil, errors.New("登录会话已失效")
+	}
+	c.User = &resp.Data
+	return &resp.Data, nil
+}
+
+// FindLatestActiveToken 查找账号内此前已创建的同名启用令牌，用于新设备或重新登录后自动找回分组密钥。
+func (c *Client) FindLatestActiveToken(ctx context.Context, tokenName string) (*TokenRecord, string, error) {
+	if c.User == nil || c.User.ID <= 0 {
+		return nil, "", errors.New("请先登录账号")
+	}
+	tokenName = strings.TrimSpace(tokenName)
+	if tokenName == "" {
+		return nil, "", errors.New("令牌名称不能为空")
+	}
+	items, err := c.searchTokens(ctx, tokenName)
+	if err != nil {
+		return nil, "", err
+	}
+	var best *TokenRecord
+	for i := range items {
+		t := &items[i]
+		if t.Status == 1 && t.Name == tokenName {
+			if best == nil || t.ID > best.ID {
+				best = t
+			}
+		}
+	}
+	if best == nil {
+		return nil, "", errors.New("未找到已有同名启用令牌")
+	}
+	fullKey, err := c.fetchFullTokenKey(ctx, best.ID)
+	if err != nil {
+		return nil, "", err
+	}
+	return best, fullKey, nil
 }
 
 // GetUserGroups 获取当前登录账号的所有可用分组，并自动标注推荐的 0.4X 对话分组。

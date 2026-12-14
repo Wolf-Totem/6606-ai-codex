@@ -383,9 +383,10 @@ type AppConfig struct {
 	Route               string           `json:"route"` // 选中的线路 ID（如 main / cf / primary / route_0）
 	ActiveAPIBaseURL    string           `json:"active_api_base_url"`
 	AllowedAPIBaseURLs  []string         `json:"allowed_api_base_urls"`
-	Username            string           `json:"username"`
-	UserID              int              `json:"user_id"`
-	DefaultChatModel    string           `json:"default_chat_model"`
+	Username             string        `json:"username"`
+	UserID               int           `json:"user_id"`
+	RememberLogin        *bool         `json:"remember_login,omitempty"`         // 默认 true：加密记住账号密码与登录会话，下次启动自动登录
+	DefaultChatModel     string        `json:"default_chat_model"`
 	DefaultReasoning    string           `json:"default_reasoning"`
 	AutoSyncModels       bool          `json:"auto_sync_models"`
 	MinimizeOnClose      *bool         `json:"minimize_on_close,omitempty"`      // 默认 true：点右上角 × 自动收起到右下角系统托盘

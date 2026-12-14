@@ -12,23 +12,24 @@ import (
 	"github.com/6606ai/6606codex/internal/config"
 )
 
-func secretFilePath(role config.KeyRole) (string, error) {
-	if err := ValidateRole(role); err != nil {
-		return "", err
+func namedSecretFilePath(name string) (string, error) {
+	clean := strings.TrimSpace(name)
+	if clean == "" || strings.ContainsAny(clean, `/\:.`) {
+		return "", fmt.Errorf("非法的密钥标识: %s", name)
 	}
 	dir, err := config.StateDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "secrets", fmt.Sprintf("%s.key", role)), nil
+	return filepath.Join(dir, "secrets", fmt.Sprintf("%s.key", clean)), nil
 }
 
-func Save(role config.KeyRole, plain string) error {
+func saveNamed(name, plain string) error {
 	p := strings.TrimSpace(plain)
 	if p == "" {
 		return errors.New("密钥不能为空")
 	}
-	dst, err := secretFilePath(role)
+	dst, err := namedSecretFilePath(name)
 	if err != nil {
 		return err
 	}
@@ -38,8 +39,8 @@ func Save(role config.KeyRole, plain string) error {
 	return os.WriteFile(dst, []byte(p), 0o600)
 }
 
-func Load(role config.KeyRole) (string, error) {
-	src, err := secretFilePath(role)
+func loadNamed(name string) (string, error) {
+	src, err := namedSecretFilePath(name)
 	if err != nil {
 		return "", err
 	}
@@ -57,8 +58,8 @@ func Load(role config.KeyRole) (string, error) {
 	return val, nil
 }
 
-func Delete(role config.KeyRole) error {
-	src, err := secretFilePath(role)
+func deleteNamed(name string) error {
+	src, err := namedSecretFilePath(name)
 	if err != nil {
 		return err
 	}
@@ -66,4 +67,25 @@ func Delete(role config.KeyRole) error {
 		return err
 	}
 	return nil
+}
+
+func Save(role config.KeyRole, plain string) error {
+	if err := ValidateRole(role); err != nil {
+		return err
+	}
+	return saveNamed(string(role), plain)
+}
+
+func Load(role config.KeyRole) (string, error) {
+	if err := ValidateRole(role); err != nil {
+		return "", err
+	}
+	return loadNamed(string(role))
+}
+
+func Delete(role config.KeyRole) error {
+	if err := ValidateRole(role); err != nil {
+		return err
+	}
+	return deleteNamed(string(role))
 }

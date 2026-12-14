@@ -1,6 +1,7 @@
 package secret
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -8,7 +9,63 @@ import (
 	"github.com/6606ai/6606codex/internal/config"
 )
 
+const accountSecretName = "account"
+
+// SavedCookie 保存中转站登录会话 Cookie（加密落盘，仅用于自动恢复登录状态）。
+type SavedCookie struct {
+	Name   string `json:"name"`
+	Value  string `json:"value"`
+	Path   string `json:"path,omitempty"`
+	Domain string `json:"domain,omitempty"`
+}
+
+// AccountCredential 保存中转站登录凭据与会话（通过 Windows DPAPI / macOS 钥匙串加密存储）。
+type AccountCredential struct {
+	SiteURL  string        `json:"site_url"`
+	Username string        `json:"username"`
+	Password string        `json:"password,omitempty"`
+	UserID   int           `json:"user_id,omitempty"`
+	Cookies  []SavedCookie `json:"cookies,omitempty"`
+}
+
 var ErrNotFound = errors.New("未找到已保存的密钥")
+
+func SaveAccount(cred AccountCredential) error {
+	cred.SiteURL = strings.TrimRight(strings.TrimSpace(cred.SiteURL), "/")
+	cred.Username = strings.TrimSpace(cred.Username)
+	if cred.SiteURL == "" || cred.Username == "" {
+		return errors.New("站点地址和用户名不能为空")
+	}
+	raw, err := json.Marshal(cred)
+	if err != nil {
+		return err
+	}
+	return saveNamed(accountSecretName, string(raw))
+}
+
+func LoadAccount() (*AccountCredential, error) {
+	raw, err := loadNamed(accountSecretName)
+	if err != nil {
+		return nil, err
+	}
+	var cred AccountCredential
+	if err := json.Unmarshal([]byte(raw), &cred); err != nil {
+		return nil, ErrNotFound
+	}
+	if strings.TrimSpace(cred.Username) == "" || strings.TrimSpace(cred.SiteURL) == "" {
+		return nil, ErrNotFound
+	}
+	return &cred, nil
+}
+
+func DeleteAccount() error {
+	return deleteNamed(accountSecretName)
+}
+
+func HasSavedAccount() bool {
+	_, err := LoadAccount()
+	return err == nil
+}
 
 func ValidateRole(role config.KeyRole) error {
 	switch role {

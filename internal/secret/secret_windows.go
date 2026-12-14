@@ -14,24 +14,24 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func secretFilePath(role config.KeyRole) (string, error) {
-	if err := ValidateRole(role); err != nil {
-		return "", err
+func namedSecretFilePath(name string) (string, error) {
+	clean := strings.TrimSpace(name)
+	if clean == "" || strings.ContainsAny(clean, `/\:.`) {
+		return "", fmt.Errorf("非法的密钥标识: %s", name)
 	}
 	dir, err := config.StateDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "secrets", fmt.Sprintf("%s.dpapi", role)), nil
+	return filepath.Join(dir, "secrets", fmt.Sprintf("%s.dpapi", clean)), nil
 }
 
-// Save 使用 Windows 当前用户 DPAPI 加密落盘，其他账户无法解密。
-func Save(role config.KeyRole, plain string) error {
+func saveNamed(name, plain string) error {
 	p := strings.TrimSpace(plain)
 	if p == "" {
 		return errors.New("密钥不能为空")
 	}
-	dst, err := secretFilePath(role)
+	dst, err := namedSecretFilePath(name)
 	if err != nil {
 		return err
 	}
@@ -50,9 +50,9 @@ func Save(role config.KeyRole, plain string) error {
 		Data: &raw[0],
 	}
 	var outBlob windows.DataBlob
-	desc, _ := windows.UTF16PtrFromString("6606Codex-" + string(role))
+	desc, _ := windows.UTF16PtrFromString("6606Codex-" + name)
 	if err := windows.CryptProtectData(&inBlob, desc, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &outBlob); err != nil {
-		return fmt.Errorf("Windows 系统加密保存密钥失败: %w", err)
+		return fmt.Errorf("Windows 系统加密保存凭据失败: %w", err)
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(outBlob.Data)))
 
@@ -67,9 +67,8 @@ func Save(role config.KeyRole, plain string) error {
 	return os.Rename(tmp, dst)
 }
 
-// Load 使用 Windows 当前用户 DPAPI 解密密钥。
-func Load(role config.KeyRole) (string, error) {
-	src, err := secretFilePath(role)
+func loadNamed(name string) (string, error) {
+	src, err := namedSecretFilePath(name)
 	if err != nil {
 		return "", err
 	}
@@ -89,7 +88,7 @@ func Load(role config.KeyRole) (string, error) {
 	}
 	var outBlob windows.DataBlob
 	if err := windows.CryptUnprotectData(&inBlob, nil, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &outBlob); err != nil {
-		return "", fmt.Errorf("Windows 系统解密密钥失败（请确认使用同一 Windows 账户运行）: %w", err)
+		return "", fmt.Errorf("Windows 系统解密凭据失败（请确认使用同一 Windows 账户运行）: %w", err)
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(outBlob.Data)))
 
@@ -104,8 +103,8 @@ func Load(role config.KeyRole) (string, error) {
 	return res, nil
 }
 
-func Delete(role config.KeyRole) error {
-	src, err := secretFilePath(role)
+func deleteNamed(name string) error {
+	src, err := namedSecretFilePath(name)
 	if err != nil {
 		return err
 	}
@@ -113,4 +112,27 @@ func Delete(role config.KeyRole) error {
 		return err
 	}
 	return nil
+}
+
+// Save 使用 Windows 当前用户 DPAPI 加密落盘，其他账户无法解密。
+func Save(role config.KeyRole, plain string) error {
+	if err := ValidateRole(role); err != nil {
+		return err
+	}
+	return saveNamed(string(role), plain)
+}
+
+// Load 使用 Windows 当前用户 DPAPI 解密密钥。
+func Load(role config.KeyRole) (string, error) {
+	if err := ValidateRole(role); err != nil {
+		return "", err
+	}
+	return loadNamed(string(role))
+}
+
+func Delete(role config.KeyRole) error {
+	if err := ValidateRole(role); err != nil {
+		return err
+	}
+	return deleteNamed(string(role))
 }

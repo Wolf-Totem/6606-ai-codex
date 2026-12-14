@@ -28,17 +28,18 @@ import (
 const roleRootUser = 100
 
 type App struct {
-	ctx            context.Context
-	edition        config.Edition
-	appVersion     string
-	client         *api6606.Client
-	agentInitError string
-	autoStarted    bool
-	allowQuit      bool
-	tray           tray.Controller
-	trayNotified   bool
-	lastUpdateInfo *updater.UpdateCheckResult
-	lastNoticeURL  string
+	ctx              context.Context
+	edition          config.Edition
+	appVersion       string
+	client           *api6606.Client
+	agentInitError   string
+	autoStarted      bool
+	allowQuit        bool
+	tray             tray.Controller
+	trayNotified     bool
+	lastUpdateInfo   *updater.UpdateCheckResult
+	lastNoticeURL    string
+	pendingLoginPass string
 }
 
 func NewApp(edition config.Edition, version string, autoStarted bool) *App {
@@ -249,6 +250,7 @@ type DashboardState struct {
 	Lock             lockpolicy.LockStatus `json:"lock"`
 	SetupReady       bool                  `json:"setup_ready"`
 	LoggedIn         bool                  `json:"logged_in"`
+	HasSavedAccount  bool                  `json:"has_saved_account"`
 	IsRoot           bool                  `json:"is_root"`
 	UserRole         int                   `json:"user_role"`
 	AutoStartEnabled bool                  `json:"auto_start_enabled"`
@@ -257,9 +259,20 @@ type DashboardState struct {
 }
 
 type ActionResult struct {
-	Success   bool           `json:"success"`
-	Message   string         `json:"message"`
-	Dashboard DashboardState `json:"dashboard"`
+	Success          bool           `json:"success"`
+	Message          string         `json:"message"`
+	NeedRestartCodex bool           `json:"need_restart_codex,omitempty"`
+	RestartReason    string         `json:"restart_reason,omitempty"`
+	Dashboard        DashboardState `json:"dashboard"`
+}
+
+type AutoLoginResult struct {
+	LoggedIn     bool                `json:"logged_in"`
+	AutoRestored bool                `json:"auto_restored"`
+	RestoredKeys []string            `json:"restored_keys,omitempty"`
+	Message      string              `json:"message,omitempty"`
+	Groups       []api6606.GroupItem `json:"groups,omitempty"`
+	Dashboard    DashboardState      `json:"dashboard"`
 }
 
 func (a *App) isAdminPrivileged() bool {
@@ -325,6 +338,7 @@ func (a *App) GetDashboard() DashboardState {
 		Lock:             viewLock,
 		SetupReady:       setupReady,
 		LoggedIn:         loggedIn,
+		HasSavedAccount:  secret.HasSavedAccount(),
 		IsRoot:           admin,
 		UserRole:         userRole,
 		AutoStartEnabled: autostart.IsEnabled(),
@@ -412,20 +426,105 @@ func syncRolePresence(cfg *config.AppConfig) {
 	check(config.RoleVideo, &cfg.Video)
 }
 
+func rememberLoginEnabled(cfg *config.AppConfig) bool {
+	if cfg == nil || cfg.RememberLogin == nil {
+		return true
+	}
+	return *cfg.RememberLogin
+}
+
+func (a *App) persistAccountLogin(cfg *config.AppConfig, user api6606.UserInfo, password string) {
+	if !rememberLoginEnabled(cfg) {
+		return
+	}
+	if a.client == nil || strings.TrimSpace(user.Username) == "" {
+		return
+	}
+	// 如果本次仅通过 Cookie 刷新未带明文密码，保留此前已加密存过的密码
+	pw := password
+	if pw == "" {
+		if existing, err := secret.LoadAccount(); err == nil && existing != nil &&
+			strings.EqualFold(existing.SiteURL, a.client.SiteURL) &&
+			strings.EqualFold(existing.Username, user.Username) {
+			pw = existing.Password
+		}
+	}
+	_ = secret.SaveAccount(secret.AccountCredential{
+		SiteURL:  a.client.SiteURL,
+		Username: user.Username,
+		Password: pw,
+		UserID:   user.ID,
+		Cookies:  a.client.ExportCookies(),
+	})
+}
+
+func roleLabelCN(role config.KeyRole) string {
+	switch role {
+	case config.RoleImage:
+		return "图像生成"
+	case config.RoleVideo:
+		return "视频生成"
+	default:
+		return "对话"
+	}
+}
+
+func containsString(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+// restoreMissingRoleKeysFromAccount 登录成功后，若本地尚未配置某角色密钥，自动从账号内找回本工具此前建过的同名启用令牌并加密保存。
+func (a *App) restoreMissingRoleKeysFromAccount(ctx context.Context) []string {
+	if a.client == nil || a.client.User == nil || a.client.User.ID <= 0 {
+		return nil
+	}
+	cfg, _ := config.Load()
+	syncRolePresence(cfg)
+	restored := make([]string, 0, 3)
+	for _, role := range []config.KeyRole{config.RoleChat, config.RoleImage, config.RoleVideo} {
+		if roleSlotPtr(cfg, role).Configured {
+			continue
+		}
+		tok, fullKey, err := a.client.FindLatestActiveToken(ctx, defaultTokenName(role))
+		if err != nil || tok == nil || fullKey == "" {
+			continue
+		}
+		grp := strings.TrimSpace(tok.Group)
+		if grp == "" {
+			grp = "默认分组"
+		}
+		if _, err := a.verifyAndStoreKey(role, fullKey, grp, tok.Name); err == nil {
+			restored = append(restored, fmt.Sprintf("%s（%s）", roleLabelCN(role), grp))
+		}
+	}
+	return restored
+}
+
 func (a *App) Login6606(username, password string) (*api6606.LoginResult, error) {
 	if a.edition == config.EditionAgent && !config.GetActiveProfile().AgentConfigured {
 		return nil, errors.New("请先在程序同目录的 site.json 中填写站点域名")
 	}
 	res, err := a.client.Login(a.bgCtx(), username, password)
 	if err != nil {
+		a.pendingLoginPass = ""
 		return nil, err
 	}
-	if !res.Need2FA {
-		cfg, _ := config.Load()
-		cfg.Username = res.User.Username
-		cfg.UserID = res.User.ID
-		_ = config.Save(cfg)
+	if res.Need2FA {
+		a.pendingLoginPass = password
+		return res, nil
 	}
+	a.pendingLoginPass = ""
+	cfg, _ := config.Load()
+	cfg.Username = res.User.Username
+	cfg.UserID = res.User.ID
+	_ = config.Save(cfg)
+	a.persistAccountLogin(cfg, res.User, password)
+	_ = a.restoreMissingRoleKeysFromAccount(a.bgCtx())
 	return res, nil
 }
 
@@ -434,18 +533,122 @@ func (a *App) Verify2FA6606(code string) (*api6606.LoginResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	pw := a.pendingLoginPass
+	a.pendingLoginPass = ""
 	cfg, _ := config.Load()
 	cfg.Username = res.User.Username
 	cfg.UserID = res.User.ID
 	_ = config.Save(cfg)
+	a.persistAccountLogin(cfg, res.User, pw)
+	_ = a.restoreMissingRoleKeysFromAccount(a.bgCtx())
 	return res, nil
 }
 
-func (a *App) Logout6606() *ActionResult {
-	a.client = api6606.NewClientForSite(config.GetActiveProfile().SiteURL)
+// TryAutoLogin 启动时自动从系统加密存储读取上次保存的中转站会话/账号密码并完成免密登录，同时自动拉取分组与找回已有密钥。
+func (a *App) TryAutoLogin() AutoLoginResult {
+	ctx := a.bgCtx()
+	if a.edition == config.EditionAgent && !config.GetActiveProfile().AgentConfigured {
+		return AutoLoginResult{Dashboard: a.GetDashboard()}
+	}
+	// 如果内存里已经是已登录态，直接拉一次分组返回
+	if a.client != nil && a.client.User != nil && a.client.User.ID > 0 {
+		groups, _ := a.client.GetUserGroups(ctx)
+		return AutoLoginResult{
+			LoggedIn:  true,
+			Groups:    groups,
+			Dashboard: a.GetDashboard(),
+		}
+	}
+
+	cfg, _ := config.Load()
+	if !rememberLoginEnabled(cfg) {
+		return AutoLoginResult{Dashboard: a.GetDashboard()}
+	}
+	cred, err := secret.LoadAccount()
+	if err != nil || cred == nil {
+		return AutoLoginResult{Dashboard: a.GetDashboard()}
+	}
+	if a.client == nil || !strings.EqualFold(cred.SiteURL, a.client.SiteURL) {
+		return AutoLoginResult{Dashboard: a.GetDashboard()}
+	}
+
+	var loggedUser *api6606.UserInfo
+	// 1. 优先恢复加密保存的登录会话 Cookie（兼容已开两步验证的账号）
+	if len(cred.Cookies) > 0 {
+		a.client.ImportCookies(cred.Cookies, cred.UserID)
+		if u, uerr := a.client.GetSelf(ctx); uerr == nil && u != nil && u.ID > 0 {
+			loggedUser = u
+		}
+	}
+	// 2. 若会话已过期且本地加密存有密码，则自动静默重新登录刷新会话
+	if loggedUser == nil && strings.TrimSpace(cred.Password) != "" {
+		freshClient := api6606.NewClientForSite(a.client.SiteURL)
+		if loginRes, lerr := freshClient.Login(ctx, cred.Username, cred.Password); lerr == nil && loginRes != nil && !loginRes.Need2FA && loginRes.User.ID > 0 {
+			a.client = freshClient
+			u := loginRes.User
+			loggedUser = &u
+		}
+	}
+	if loggedUser == nil {
+		return AutoLoginResult{Dashboard: a.GetDashboard()}
+	}
+
+	cfg.Username = loggedUser.Username
+	cfg.UserID = loggedUser.ID
+	_ = config.Save(cfg)
+	a.persistAccountLogin(cfg, *loggedUser, cred.Password)
+	restored := a.restoreMissingRoleKeysFromAccount(ctx)
+	groups, _ := a.client.GetUserGroups(ctx)
+
+	msg := fmt.Sprintf("已自动登录账号 %s，并加载了 %d 个可用分组", loggedUser.Username, len(groups))
+	if len(restored) > 0 {
+		msg += "（同时自动找回已绑密钥：" + strings.Join(restored, "、") + "）"
+	}
+	msg += "。"
+
+	return AutoLoginResult{
+		LoggedIn:     true,
+		AutoRestored: true,
+		RestoredKeys: restored,
+		Message:      msg,
+		Groups:       groups,
+		Dashboard:    a.GetDashboard(),
+	}
+}
+
+// SetRememberLogin 开关「记住账号密码与登录态，下次启动自动登录」。关闭时立即清除本地已加密保存的登录凭据。
+func (a *App) SetRememberLogin(enabled bool) (*ActionResult, error) {
+	cfg, _ := config.Load()
+	v := enabled
+	cfg.RememberLogin = &v
+	if err := config.Save(cfg); err != nil {
+		return nil, err
+	}
+	if !enabled {
+		_ = secret.DeleteAccount()
+		return &ActionResult{
+			Success:   true,
+			Message:   "已关闭自动登录，并已清除本地保存的账号登录凭据（已绑定的分组密钥不受影响）。",
+			Dashboard: a.GetDashboard(),
+		}, nil
+	}
+	if a.client != nil && a.client.User != nil && a.client.User.ID > 0 {
+		a.persistAccountLogin(cfg, *a.client.User, "")
+	}
 	return &ActionResult{
 		Success:   true,
-		Message:   "已退出当前登录状态（已保存的加密密钥不受影响）。",
+		Message:   "已开启「系统加密记住登录状态」，下次打开软件将自动登录并读取分组与密钥。",
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
+func (a *App) Logout6606() *ActionResult {
+	a.pendingLoginPass = ""
+	a.client = api6606.NewClientForSite(config.GetActiveProfile().SiteURL)
+	_ = secret.DeleteAccount()
+	return &ActionResult{
+		Success:   true,
+		Message:   "已退出当前登录状态并清除自动登录凭据（已保存的加密分组密钥不受影响）。",
 		Dashboard: a.GetDashboard(),
 	}
 }
@@ -472,7 +675,11 @@ func (a *App) AutoBindGroupKey(roleStr, groupName string) (*ActionResult, error)
 	if reused {
 		action = "已自动复用账号内已有令牌并加密保存"
 	}
-	res.Message = fmt.Sprintf("%s「%s」分组密钥（共拉取到 %d 个可用模型）。", action, groupName, roleModelCount(res.Dashboard.Config, role))
+	if res.NeedRestartCodex && res.RestartReason != "" {
+		res.Message = res.RestartReason
+	} else {
+		res.Message = fmt.Sprintf("%s「%s」分组密钥（共拉取到 %d 个可用模型）。", action, groupName, roleModelCount(res.Dashboard.Config, role))
+	}
 	return res, nil
 }
 
@@ -492,7 +699,11 @@ func (a *App) SaveManualKey(roleStr, rawKey, groupLabel string) (*ActionResult, 
 	if err != nil {
 		return nil, err
 	}
-	res.Message = fmt.Sprintf("密钥核验通过并已安全保存（实时拉取到 %d 个可用模型）。", roleModelCount(res.Dashboard.Config, role))
+	if res.NeedRestartCodex && res.RestartReason != "" {
+		res.Message = res.RestartReason
+	} else {
+		res.Message = fmt.Sprintf("密钥核验通过并已安全保存（实时拉取到 %d 个可用模型）。", roleModelCount(res.Dashboard.Config, role))
+	}
 	return res, nil
 }
 
@@ -516,7 +727,7 @@ func (a *App) verifyAndStoreKey(role config.KeyRole, fullKey, groupName, tokenNa
 		for _, m := range imgModels {
 			models = append(models, m.Model)
 		}
-		if cfg.Media.DefaultImageModel == "" && len(models) > 0 {
+		if len(models) > 0 && (cfg.Media.DefaultImageModel == "" || !containsString(models, cfg.Media.DefaultImageModel)) {
 			cfg.Media.DefaultImageModel = models[0]
 		}
 	case config.RoleVideo:
@@ -527,7 +738,7 @@ func (a *App) verifyAndStoreKey(role config.KeyRole, fullKey, groupName, tokenNa
 		for _, m := range vidModels {
 			models = append(models, m.Model)
 		}
-		if cfg.Media.DefaultVideoModel == "" && len(models) > 0 {
+		if len(models) > 0 && (cfg.Media.DefaultVideoModel == "" || !containsString(models, cfg.Media.DefaultVideoModel)) {
 			cfg.Media.DefaultVideoModel = models[0]
 		}
 	}
@@ -545,12 +756,44 @@ func (a *App) verifyAndStoreKey(role config.KeyRole, fullKey, groupName, tokenNa
 	slot.ModelCount = len(models)
 	slot.UpdatedAt = config.NowString()
 
+	needRestart := false
+	restartReason := ""
+	lockSt := lockpolicy.InspectStatus()
+	if lockSt.SystemLocked {
+		switch role {
+		case config.RoleChat:
+			// 已完成初始化后，切换对话分组直接免管理员权限重算并写入新分组模型目录 + 默认模型，重启 Codex 即生效！
+			if lockSt.CatalogWritable {
+				codexSt := installer.Detect(ctx)
+				if catRes, cerr := catalog.BuildCatalog(ctx, cfg, fullKey, codexSt.CodexCLIPath); cerr == nil {
+					if catalog.WriteCatalogAtomic(config.SystemCatalogPath(), catRes.CatalogBytes) == nil {
+						cfg.Chat.Models = catRes.ModelSlugs
+						cfg.Chat.ModelCount = len(catRes.ModelSlugs)
+						cfg.DefaultChatModel = catRes.DefaultModel
+						cfg.LastCatalogSyncAt = config.NowString()
+						cfg.LastCatalogSource = catRes.Source + "（" + catRes.TemplateInfo + "）"
+						cfg.LastCatalogModelCnt = len(catRes.ModelSlugs)
+						_, _ = lockpolicy.ApplyUserConfig(cfg, catRes.DefaultModel)
+						needRestart = true
+						restartReason = fmt.Sprintf("已将对话分组切换为「%s」，并免授权自动同步了该分组的 %d 个模型（默认：%s）！重启 Codex 即可立即使用新分组的模型。", groupName, len(catRes.ModelSlugs), catRes.DefaultModel)
+					}
+				}
+			}
+		case config.RoleImage, config.RoleVideo:
+			_, _, _ = lockpolicy.InstallMediaSkillAndMCP(cfg)
+			needRestart = true
+			restartReason = fmt.Sprintf("已将%s分组切换为「%s」（共 %d 个可用模型），并已自动同步内置生图/生视频插件！重启 Codex 后立即生效。", roleLabelCN(role), groupName, len(models))
+		}
+	}
+
 	if err := config.Save(cfg); err != nil {
 		return nil, err
 	}
 	return &ActionResult{
-		Success:   true,
-		Dashboard: a.GetDashboard(),
+		Success:          true,
+		NeedRestartCodex: needRestart,
+		RestartReason:    restartReason,
+		Dashboard:        a.GetDashboard(),
 	}, nil
 }
 
@@ -843,10 +1086,13 @@ func (a *App) SaveMediaPreferences(media config.MediaSettings) (*ActionResult, e
 	}
 	// 保存偏好时顺手确保生图/生视频技能包（SKILL.md + openai.yaml）与 MCP 已装进 Codex 技能目录
 	_, _, _ = lockpolicy.InstallMediaSkillAndMCP(cfg)
+	locked := lockpolicy.InspectStatus().SystemLocked
 	return &ActionResult{
-		Success:   true,
-		Message:   "生图与生视频偏好已保存，并已同步最新 Codex 技能包！重启 Codex 后立即生效。",
-		Dashboard: a.GetDashboard(),
+		Success:          true,
+		Message:          "生图与生视频偏好已保存，并已同步最新 Codex 技能包！重启 Codex 后立即生效。",
+		NeedRestartCodex: locked,
+		RestartReason:    "生图与生视频偏好和内置技能包已保存同步，重启 Codex 后即可按新偏好生效。",
+		Dashboard:        a.GetDashboard(),
 	}, nil
 }
 
@@ -859,9 +1105,11 @@ func (a *App) InstallMediaSkillNow() (*ActionResult, error) {
 	}
 	msg := fmt.Sprintf("生图/生视频技能包已安装到 Codex（共 %d 个技能目录）并已注册 MCP 工具（%s）！点「重启 Codex」后在对话框说“画一张图”或“做一个视频”即可自动识别触发。", len(skillPaths), filepath.Base(mcpPath))
 	return &ActionResult{
-		Success:   true,
-		Message:   msg,
-		Dashboard: a.GetDashboard(),
+		Success:          true,
+		Message:          msg,
+		NeedRestartCodex: true,
+		RestartReason:    fmt.Sprintf("已将生图/生视频技能包写入 %d 个 Codex 技能目录并注册 MCP 工具，重启 Codex 后在对话框直接说画图或做视频即可自动触发。", len(skillPaths)),
+		Dashboard:        a.GetDashboard(),
 	}, nil
 }
 
@@ -915,10 +1163,19 @@ func (a *App) SaveBasicSettings(defaultChatModel, defaultReasoning string, autoS
 	if err := config.Save(cfg); err != nil {
 		return nil, err
 	}
+	needRestart := false
+	restartReason := ""
+	if lockpolicy.InspectStatus().SystemLocked {
+		_, _ = lockpolicy.ApplyUserConfig(cfg, cfg.DefaultChatModel)
+		needRestart = true
+		restartReason = "默认对话模型与思考深度已写入 Codex 配置，重启 Codex 后立即生效。"
+	}
 	return &ActionResult{
-		Success:   true,
-		Message:   "默认模型与自动同步设置已保存。",
-		Dashboard: a.GetDashboard(),
+		Success:          true,
+		Message:          "默认模型与自动同步设置已保存。",
+		NeedRestartCodex: needRestart,
+		RestartReason:    restartReason,
+		Dashboard:        a.GetDashboard(),
 	}, nil
 }
 
@@ -1131,9 +1388,11 @@ func (a *App) SyncChatModelsNow() (*ActionResult, error) {
 	_, _ = lockpolicy.ApplyUserConfig(cfg, res.DefaultModel)
 
 	return &ActionResult{
-		Success:   true,
-		Message:   fmt.Sprintf("已同步最新模型：共 %d 个对话模型（默认：%s），点击「重启 Codex」即可看到最新模型。", len(res.ModelSlugs), res.DefaultModel),
-		Dashboard: a.GetDashboard(),
+		Success:          true,
+		Message:          fmt.Sprintf("已同步最新模型：共 %d 个对话模型（默认：%s），点击「重启 Codex」即可看到最新模型。", len(res.ModelSlugs), res.DefaultModel),
+		NeedRestartCodex: true,
+		RestartReason:    fmt.Sprintf("已按当前分组密钥同步了最新 %d 个对话模型（默认：%s），重启 Codex 即可立即看到并选用最新模型。", len(res.ModelSlugs), res.DefaultModel),
+		Dashboard:        a.GetDashboard(),
 	}, nil
 }
 
@@ -1147,11 +1406,15 @@ func (a *App) ApplyLockAndActivate(offlinePkgPath string) (*ActionResult, error)
 	}
 
 	codexSt := installer.Detect(ctx)
-	if codexSt.Running {
-		return nil, errors.New("检测到 Codex 正在运行，请先去左侧「线路与模型设置」点一下「关闭 Codex」，然后再点一键应用配置")
-	}
 	if !codexSt.Installed {
 		return nil, errors.New("尚未安装 Codex 客户端，请先去左侧「线路与模型设置」点「安装包与版本」下载安装，完成后再启用配置")
+	}
+	// 如果 Codex 正在运行，自动先温和关闭再应用，省去用户手动去关的麻烦
+	if codexSt.Running {
+		if cerr := installer.StopRunningCodex(ctx); cerr != nil {
+			return nil, fmt.Errorf("自动关闭运行中的 Codex 失败，请先到「线路与模型设置」手动关闭后再试: %w", cerr)
+		}
+		time.Sleep(600 * time.Millisecond)
 	}
 
 	catRes, err := catalog.BuildCatalog(ctx, cfg, chatKey, codexSt.CodexCLIPath)
@@ -1180,9 +1443,11 @@ func (a *App) ApplyLockAndActivate(offlinePkgPath string) (*ActionResult, error)
 		msg = fmt.Sprintf("【管理员】系统级防切走锁定已写入（%s）！已同步 %d 个对话模型并注册多媒体 MCP 插件。", cfg.APIV1URL(), len(catRes.ModelSlugs))
 	}
 	return &ActionResult{
-		Success:   true,
-		Message:   msg,
-		Dashboard: a.GetDashboard(),
+		Success:          true,
+		Message:          msg,
+		NeedRestartCodex: true,
+		RestartReason:    fmt.Sprintf("所有配置已写入生效！已同步当前分组的 %d 个对话模型（默认：%s），并已安装好内置生图/生视频技能包。", len(catRes.ModelSlugs), catRes.DefaultModel),
+		Dashboard:        a.GetDashboard(),
 	}, nil
 }
 

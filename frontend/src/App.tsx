@@ -31,6 +31,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  ActionResult,
   Announcement,
   api,
   CodexManifest,
@@ -93,6 +94,12 @@ export default function App() {
   const [announcement, setAnnouncement] = useState<Announcement | null>(null);
   const [noticeDismissed, setNoticeDismissed] = useState(false);
 
+  // 配置完成或切换分组后的「是否现在重启/启动 Codex」确认弹窗
+  const [restartPrompt, setRestartPrompt] = useState<{
+    reason: string;
+    codexRunning: boolean;
+  } | null>(null);
+
   // Codex 启动器首次未配置 site.json 时的域名输入
   const [siteDomainInput, setSiteDomainInput] = useState("");
 
@@ -138,6 +145,53 @@ export default function App() {
   const notify = (kind: "ok" | "err" | "warn", text: string, showRestart = false) =>
     setToast({ kind, text, showRestart });
 
+  const maybePromptRestart = (res: ActionResult) => {
+    if (res.need_restart_codex && res.dashboard.codex.installed) {
+      setRestartPrompt({
+        reason:
+          res.restart_reason ||
+          res.message ||
+          "配置已写入并生效，重启 Codex 即可使用最新分组与模型。",
+        codexRunning: res.dashboard.codex.running,
+      });
+    }
+  };
+
+  const applyGroupsAndAutoPick = (list: GroupItem[], cfgSnap?: DashboardState["config"]) => {
+    setGroups(list);
+    setSelectedGroup((prev) => {
+      const next = { ...prev };
+      const pickExistingOr = (cur: string, boundName: string | undefined, fallback: () => string) => {
+        if (cur && list.some((g) => g.name === cur)) return cur;
+        if (boundName && list.some((g) => g.name === boundName)) return boundName;
+        return fallback();
+      };
+      next.chat = pickExistingOr(prev.chat, cfgSnap?.chat.group_name, () => {
+        const rec = list.find((g) => g.recommended_chat);
+        return rec ? rec.name : list[0]?.name || "";
+      });
+      next.image = pickExistingOr(prev.image, cfgSnap?.image.group_name, () => {
+        const img = list.find(
+          (g) =>
+            g.name.includes("图") ||
+            g.desc.includes("图") ||
+            g.name.toLowerCase().includes("image")
+        );
+        return img ? img.name : list[0]?.name || "";
+      });
+      next.video = pickExistingOr(prev.video, cfgSnap?.video.group_name, () => {
+        const vid = list.find(
+          (g) =>
+            g.name.includes("视频") ||
+            g.desc.includes("视频") ||
+            g.name.toLowerCase().includes("video")
+        );
+        return vid ? vid.name : list[0]?.name || "";
+      });
+      return next;
+    });
+  };
+
   const applyDashboard = (d: DashboardState) => {
     setDash(d);
     setLogoBroken(false);
@@ -173,6 +227,21 @@ export default function App() {
 
   useEffect(() => {
     refresh();
+    // 启动后自动尝试读取系统加密保存的中转站账号与登录会话，免密自动登录并加载分组与密钥
+    api
+      .tryAutoLogin()
+      .then((res) => {
+        if (res.dashboard) {
+          applyDashboard(res.dashboard);
+        }
+        if (res.logged_in && res.groups && res.groups.length > 0) {
+          applyGroupsAndAutoPick(res.groups, res.dashboard?.config);
+        }
+        if (res.auto_restored && res.message) {
+          notify("ok", res.message);
+        }
+      })
+      .catch(() => {});
     api
       .getAnnouncement()
       .then((ann) => setAnnouncement(ann))
@@ -320,6 +389,7 @@ export default function App() {
       const res = await api.installMediaSkillNow();
       applyDashboard(res.dashboard);
       notify("ok", res.message, true);
+      maybePromptRestart(res);
     });
 
   const handleManualCheckUpdate = async () => {
@@ -382,35 +452,9 @@ export default function App() {
     }
   };
 
-  const loadGroupsAndAutoPick = async () => {
+  const loadGroupsAndAutoPick = async (cfgSnap?: DashboardState["config"]) => {
     const list = await api.fetchGroups6606();
-    setGroups(list);
-    setSelectedGroup((prev) => {
-      const next = { ...prev };
-      if (!next.chat) {
-        const rec = list.find((g) => g.recommended_chat);
-        next.chat = rec ? rec.name : list[0]?.name || "";
-      }
-      if (!next.image) {
-        const img = list.find(
-          (g) =>
-            g.name.includes("图") ||
-            g.desc.includes("图") ||
-            g.name.toLowerCase().includes("image")
-        );
-        next.image = img ? img.name : list[0]?.name || "";
-      }
-      if (!next.video) {
-        const vid = list.find(
-          (g) =>
-            g.name.includes("视频") ||
-            g.desc.includes("视频") ||
-            g.name.toLowerCase().includes("video")
-        );
-        next.video = vid ? vid.name : list[0]?.name || "";
-      }
-      return next;
-    });
+    applyGroupsAndAutoPick(list, cfgSnap || dash?.config);
   };
 
   const handleSaveSiteDomain = () =>
@@ -430,13 +474,16 @@ export default function App() {
       }
       setNeed2FA(false);
       setPassword("");
-      await loadGroupsAndAutoPick();
-      await refresh();
+      const latestDash = await api.getDashboard();
+      applyDashboard(latestDash);
+      await loadGroupsAndAutoPick(latestDash.config);
       const adminTag =
-        res.user.role >= 100 || (dash?.site.edition === "agent" && res.user.is_agent)
+        res.user.role >= 100 || (latestDash.site.edition === "agent" && res.user.is_agent)
           ? "（已识别管理员权限，已解锁高级管理面板）"
           : "";
-      notify("ok", `登录成功！欢迎 ${res.user.username}，已自动拉取你的全部可用分组。${adminTag}`);
+      const rememberTag =
+        latestDash.config.remember_login !== false ? " 已系统加密记住登录态，下次打开自动登录。" : "";
+      notify("ok", `登录成功！欢迎 ${res.user.username}，已自动拉取你的全部可用分组。${adminTag}${rememberTag}`);
     });
 
   const handleVerify2FA = () =>
@@ -445,9 +492,17 @@ export default function App() {
       setNeed2FA(false);
       setTwoFACode("");
       setPassword("");
-      await loadGroupsAndAutoPick();
-      await refresh();
-      notify("ok", `两步验证通过！欢迎 ${res.user.username}，已自动拉取可用分组。`);
+      const latestDash = await api.getDashboard();
+      applyDashboard(latestDash);
+      await loadGroupsAndAutoPick(latestDash.config);
+      notify("ok", `两步验证通过！欢迎 ${res.user.username}，已自动拉取可用分组并加密记住登录会话。`);
+    });
+
+  const handleToggleRememberLogin = (enabled: boolean) =>
+    run(enabled ? "正在开启自动记住登录..." : "正在关闭并清除保存的登录凭据...", async () => {
+      const res = await api.setRememberLogin(enabled);
+      applyDashboard(res.dashboard);
+      notify("ok", res.message);
     });
 
   const handleLogout = () =>
@@ -459,22 +514,24 @@ export default function App() {
     });
 
   const handleAutoBind = (role: RoleKey) =>
-    run("正在获取/创建分组密钥并拉取模型...", async () => {
+    run("正在切换/创建分组密钥并同步模型...", async () => {
       const groupName = selectedGroup[role];
       if (!groupName) {
         throw new Error("请先登录账号并选择对应分组");
       }
       const res = await api.autoBindGroupKey(role, groupName);
       applyDashboard(res.dashboard);
-      notify("ok", res.message);
+      notify("ok", res.message, !!res.need_restart_codex);
+      maybePromptRestart(res);
     });
 
   const handleManualSave = (role: RoleKey) =>
-    run("正在联网核验密钥并拉取模型...", async () => {
+    run("正在联网核验密钥并同步模型...", async () => {
       const res = await api.saveManualKey(role, manualKey[role], manualLabel[role]);
       applyDashboard(res.dashboard);
       setManualKey((p) => ({ ...p, [role]: "" }));
-      notify("ok", res.message);
+      notify("ok", res.message, !!res.need_restart_codex);
+      maybePromptRestart(res);
     });
 
   const handleClearKey = (role: RoleKey) =>
@@ -505,6 +562,7 @@ export default function App() {
       const res = await api.applyLockAndActivate(offlinePath);
       applyDashboard(res.dashboard);
       notify("ok", res.message, true);
+      maybePromptRestart(res);
     });
 
   const handleSyncModels = () =>
@@ -512,6 +570,7 @@ export default function App() {
       const res = await api.syncChatModelsNow();
       applyDashboard(res.dashboard);
       notify("ok", res.message, true);
+      maybePromptRestart(res);
     });
 
   const handleLaunch = () =>
@@ -587,6 +646,7 @@ export default function App() {
   const appTitle = isLauncherEdition ? `${brand} · Codex 启动器` : "6606.ai Codex 管家";
   const minimizeOnClose = cfg.minimize_on_close !== false;
   const autoCheckUpdate = cfg.auto_check_update !== false;
+  const rememberLogin = cfg.remember_login !== false;
 
   // Codex 启动器版若尚未配置 site.json 域名，展示极简的一行域名配置页（零“代理商”字眼）
   if (isLauncherEdition && !site.agent_configured) {
@@ -777,8 +837,17 @@ export default function App() {
                   onClick={() => handleAutoBind(role)}
                 >
                   <Sparkles size={15} />
-                  一键获取/创建并保存
+                  {slot.configured && selectedGroup[role] && selectedGroup[role] !== slot.group_name
+                    ? "切换分组并立即生效"
+                    : slot.configured
+                    ? "更新/同步此分组"
+                    : "一键获取/创建并保存"}
                 </button>
+              </div>
+            )}
+            {slot.configured && setupReady && (
+              <div style={{ fontSize: 12, color: "#0369a1", marginTop: 8 }}>
+                💡 已配置好的 Codex 随时可以在上方换选其他分组点右侧按钮：会自动替换密钥、免管理员弹窗同步该分组的新模型，并弹窗询问是否立即重启 Codex！
               </div>
             )}
           </div>
@@ -1443,7 +1512,7 @@ export default function App() {
                 )}
               </div>
               <p className="card-sub">
-                登录成功后会自动读取你账号下所有可用分组与倍率，帮你在下面一键复用或创建对话、生图、视频专属密钥（密码仅用于本次登录，绝不保存在本地）。
+                登录成功后会自动读取你账号下所有可用分组与倍率，帮你在下面一键复用或创建对话、生图、视频专属密钥。开启下方「记住登录」后，账号凭据与已绑定密钥均通过系统安全加密（{isMacOS ? "macOS 钥匙串" : "Windows DPAPI"}）保存，下次打开软件自动登录并加载全部分组与密钥。
               </p>
               <div className="row">
                 <input
@@ -1457,21 +1526,48 @@ export default function App() {
                   type="password"
                   className="input"
                   style={{ maxWidth: 230 }}
-                  placeholder="登录密码"
+                  placeholder={dash.logged_in && dash.has_saved_account ? "已加密记住密码（可直接切换分组）" : "登录密码"}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                 />
                 <button className="btn btn-primary" disabled={!!busy} onClick={handleLogin}>
-                  登录并拉取分组
+                  {dash.logged_in ? "重新登录" : "登录并拉取分组"}
                 </button>
                 {dash.logged_in && (
                   <button
                     className="btn"
                     disabled={!!busy}
-                    onClick={() => run("正在刷新分组列表...", loadGroupsAndAutoPick)}
+                    onClick={() => run("正在刷新分组列表...", () => loadGroupsAndAutoPick())}
                   >
                     刷新分组
                   </button>
+                )}
+              </div>
+              <div className="row" style={{ marginTop: 10, justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                <label
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: 12.5,
+                    color: "#334155",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={rememberLogin}
+                    disabled={!!busy}
+                    onChange={(e) => handleToggleRememberLogin(e.target.checked)}
+                  />
+                  <span>
+                    记住中转站账号密码与登录状态，下次打开自动登录（已通过系统加密保存，点退出登录自动清除）
+                  </span>
+                </label>
+                {dash.has_saved_account && (
+                  <span className="badge info" style={{ fontSize: 11.5 }}>
+                    已开启下次自动登录
+                  </span>
                 )}
               </div>
               {need2FA && (
@@ -1758,7 +1854,8 @@ export default function App() {
                   run("正在保存生图与生视频设置...", async () => {
                     const res = await api.saveMediaPreferences(mediaForm);
                     applyDashboard(res.dashboard);
-                    notify("ok", res.message);
+                    notify("ok", res.message, !!res.need_restart_codex);
+                    maybePromptRestart(res);
                   })
                 }
               >
@@ -2007,7 +2104,8 @@ export default function App() {
                         autoSyncModels
                       );
                       applyDashboard(res.dashboard);
-                      notify("ok", res.message);
+                      notify("ok", res.message, !!res.need_restart_codex);
+                      maybePromptRestart(res);
                     })
                   }
                 >
@@ -2383,6 +2481,59 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* ==================== 配置生效 / 切换分组后提示重启 Codex 弹窗 ==================== */}
+      {restartPrompt && (
+        <div
+          className="modal-mask"
+          onClick={() => {
+            if (!busy) setRestartPrompt(null);
+          }}
+        >
+          <div className="modal-card" style={{ maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+              <div className="card-title" style={{ margin: 0, fontSize: 17.5 }}>
+                <RotateCw size={19} color="#2563eb" />{" "}
+                {restartPrompt.codexRunning ? "配置已更新，是否现在重启 Codex？" : "配置已就绪，是否现在启动 Codex？"}
+              </div>
+              <button className="btn btn-sm" disabled={!!busy} onClick={() => setRestartPrompt(null)}>
+                <X size={14} /> 关闭
+              </button>
+            </div>
+            <p style={{ fontSize: 13.5, lineHeight: 1.65, color: "#334155", marginBottom: 16 }}>
+              {restartPrompt.reason}
+            </p>
+            <div className="row" style={{ justifyContent: "flex-end", gap: 10 }}>
+              <button className="btn" disabled={!!busy} onClick={() => setRestartPrompt(null)}>
+                稍后再说
+              </button>
+              <button
+                className="btn btn-success"
+                disabled={!!busy}
+                onClick={() => {
+                  const wasRunning = restartPrompt.codexRunning;
+                  setRestartPrompt(null);
+                  if (wasRunning) {
+                    handleRestartCodex();
+                  } else {
+                    handleLaunch();
+                  }
+                }}
+              >
+                {restartPrompt.codexRunning ? (
+                  <>
+                    <RotateCw size={15} /> 立即重启 Codex
+                  </>
+                ) : (
+                  <>
+                    <Play size={15} /> 立即启动 Codex
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ==================== 发现软件新版本自动更新弹窗 ==================== */}
       {updateModalOpen && updateInfo && updateInfo.has_update && (
         <div

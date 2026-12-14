@@ -51,6 +51,7 @@ export interface AppConfig {
   allowed_api_base_urls: string[];
   username: string;
   user_id: number;
+  remember_login?: boolean;
   default_chat_model: string;
   default_reasoning: string;
   auto_sync_models: boolean;
@@ -198,6 +199,7 @@ export interface DashboardState {
   lock: LockStatus;
   setup_ready: boolean;
   logged_in: boolean;
+  has_saved_account: boolean;
   is_root: boolean;
   user_role: number;
   auto_start_enabled: boolean;
@@ -208,6 +210,17 @@ export interface DashboardState {
 export interface ActionResult {
   success: boolean;
   message: string;
+  need_restart_codex?: boolean;
+  restart_reason?: string;
+  dashboard: DashboardState;
+}
+
+export interface AutoLoginResult {
+  logged_in: boolean;
+  auto_restored: boolean;
+  restored_keys?: string[];
+  message?: string;
+  groups?: GroupItem[];
   dashboard: DashboardState;
 }
 
@@ -247,6 +260,8 @@ declare global {
           ReloadAgentSite(): Promise<ActionResult>;
           Login6606(username: string, password: string): Promise<LoginResult>;
           Verify2FA6606(code: string): Promise<LoginResult>;
+          TryAutoLogin(): Promise<AutoLoginResult>;
+          SetRememberLogin(enabled: boolean): Promise<ActionResult>;
           Logout6606(): Promise<ActionResult>;
           FetchGroups6606(): Promise<GroupItem[]>;
           AutoBindGroupKey(role: string, groupName: string): Promise<ActionResult>;
@@ -313,6 +328,8 @@ export const api = {
   reloadAgentSite: () => backend().ReloadAgentSite(),
   login6606: (u: string, p: string) => backend().Login6606(u, p),
   verify2FA6606: (code: string) => backend().Verify2FA6606(code),
+  tryAutoLogin: () => backend().TryAutoLogin(),
+  setRememberLogin: (enabled: boolean) => backend().SetRememberLogin(enabled),
   logout6606: () => backend().Logout6606(),
   fetchGroups6606: () => backend().FetchGroups6606(),
   autoBindGroupKey: (role: string, groupName: string) => backend().AutoBindGroupKey(role, groupName),

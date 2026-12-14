@@ -32,4 +32,33 @@ func TestEncryptDecryptRoundTripInIsolatedHome(t *testing.T) {
 	if _, err := Load(config.RoleChat); err == nil {
 		t.Fatalf("expected ErrNotFound after Delete")
 	}
+
+	cred := AccountCredential{
+		SiteURL:  "https://www.6606.ai",
+		Username: "hyc0122",
+		Password: "demo-password-123!",
+		UserID:   7,
+		Cookies: []SavedCookie{
+			{Name: "session", Value: "abc-session-cookie", Path: "/"},
+		},
+	}
+	if err := SaveAccount(cred); err != nil {
+		t.Fatalf("SaveAccount failed: %v", err)
+	}
+	if !HasSavedAccount() {
+		t.Fatalf("expected HasSavedAccount true")
+	}
+	gotCred, err := LoadAccount()
+	if err != nil {
+		t.Fatalf("LoadAccount failed: %v", err)
+	}
+	if gotCred.Username != cred.Username || gotCred.Password != cred.Password || len(gotCred.Cookies) != 1 || gotCred.Cookies[0].Value != "abc-session-cookie" {
+		t.Fatalf("account credential mismatch: %+v", gotCred)
+	}
+	if err := DeleteAccount(); err != nil {
+		t.Fatalf("DeleteAccount failed: %v", err)
+	}
+	if HasSavedAccount() {
+		t.Fatalf("expected HasSavedAccount false after DeleteAccount")
+	}
 }
