@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/6606ai/6606codex/internal/config"
 )
@@ -41,6 +42,12 @@ func TestScanAllCodexInstallationsReadOnly(t *testing.T) {
 	items := ScanAllCodexInstallations(context.Background())
 	t.Logf("Scanned %d Codex installation(s) on this machine", len(items))
 	for _, it := range items {
+		if !utf8.ValidString(it.Kind) || strings.ContainsRune(it.Kind, '\uFFFD') {
+			t.Fatalf("garbled Kind string detected: %q", it.Kind)
+		}
+		if !utf8.ValidString(it.Name) || strings.ContainsRune(it.Name, '\uFFFD') {
+			t.Fatalf("garbled Name string detected: %q", it.Name)
+		}
 		t.Logf("  - %s v%s [%s] official=%v", it.Name, it.Version, it.Kind, it.IsOfficial)
 	}
 }

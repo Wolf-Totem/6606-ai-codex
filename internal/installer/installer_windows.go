@@ -4,6 +4,7 @@ package installer
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,9 +22,22 @@ const (
 
 func hiddenPowerShell(ctx context.Context, script string) *exec.Cmd {
 	ps := filepath.Join(os.Getenv("SystemRoot"), `System32\WindowsPowerShell\v1.0\powershell.exe`)
-	cmd := exec.CommandContext(ctx, ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+	// 强制无 BOM UTF-8 输出（try/catch 保护避免无控制台 GUI 进程报句柄无效）
+	utf8Prefix := "try { [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false) } catch {}; $OutputEncoding=[System.Text.UTF8Encoding]::new($false);\n"
+	cmd := exec.CommandContext(ctx, ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Prefix+script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd
+}
+
+func decodeBase64UTF8(raw []byte) []byte {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return nil
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return b
+	}
+	return raw
 }
 
 func Detect(ctx context.Context) CodexStatus {
@@ -232,23 +246,23 @@ func ScanAllCodexInstallations(ctx context.Context) []InstalledCodexItem {
 	script := `
 $items = New-Object System.Collections.ArrayList
 
-# 1. 所有 MSIX / AppX 包（含官方版与第三方自签名版、OpenAI.CodexPrimaryRuntime 运行库）
+# 1. All MSIX / AppX Codex packages (official Store + third-party/repacked + OpenAI.CodexPrimaryRuntime)
 Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object {
   $_.Name -like '*Codex*' -or $_.PackageFamilyName -like '*Codex*'
 } | ForEach-Object {
   $isOff = ($_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0')
-  $kind = if ($isOff) { '微软商店官方版' } elseif ($_.Name -like '*PrimaryRuntime*') { '其他版本运行库 (Runtime)' } else { '其他/第三方 MSIX 版' }
+  $kindCode = if ($isOff) { 'official' } elseif ($_.Name -like '*PrimaryRuntime*') { 'runtime' } else { 'third_party_msix' }
   $null = $items.Add([ordered]@{
     name        = [string]$_.Name
     version     = [string]$_.Version
-    kind        = $kind
+    kind        = $kindCode
     identifier  = [string]$_.PackageFullName
     location    = [string]$_.InstallLocation
     is_official = $isOff
   })
 }
 
-# 2. 传统安装版（控制面板卸载注册表，排除本软件和音视频解码器 Codec）
+# 2. Classic desktop installers from Uninstall registry (exclude our launcher/manager & audio/video codecs)
 $regPaths = @(
   'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
   'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -256,20 +270,20 @@ $regPaths = @(
 )
 Get-ItemProperty $regPaths -ErrorAction SilentlyContinue | Where-Object {
   $dn = [string]$_.DisplayName
-  $dn -match '(?i)\bCodex\b' -and $dn -notmatch '6606|管家|启动器|CodexLauncher|CodexAgent'
+  $dn -match '(?i)\bCodex\b' -and $dn -notmatch '6606|CodexLauncher|CodexAgent' -and $dn -notlike '*管家*' -and $dn -notlike '*启动器*'
 } | ForEach-Object {
   $uStr = if ($_.QuietUninstallString) { [string]$_.QuietUninstallString } else { [string]$_.UninstallString }
   $null = $items.Add([ordered]@{
     name        = [string]$_.DisplayName
     version     = [string]$_.DisplayVersion
-    kind        = '传统桌面安装版'
+    kind        = 'desktop_installer'
     identifier  = $uStr
     location    = [string]$_.InstallLocation
     is_official = $false
   })
 }
 
-# 3. 常见独立目录便携版/旧版残留
+# 3. Standalone portable / leftover folders
 foreach ($dir in @(
   (Join-Path $env:LOCALAPPDATA 'Programs\Codex'),
   (Join-Path $env:LOCALAPPDATA 'Codex'),
@@ -277,9 +291,9 @@ foreach ($dir in @(
 )) {
   if (Test-Path $dir) {
     $null = $items.Add([ordered]@{
-      name        = "本地安装目录 ($(Split-Path -Leaf $dir))"
+      name        = "Codex ($(Split-Path -Leaf $dir))"
       version     = ''
-      kind        = '独立目录版/残留目录'
+      kind        = 'local_dir'
       identifier  = $dir
       location    = $dir
       is_official = $false
@@ -287,27 +301,28 @@ foreach ($dir in @(
   }
 }
 
-# 4. 全局命令行 CLI 版（npm / pnpm / 独立 codex.exe，排除 WindowsApps 官方包内 CLI）
+# 4. Global CLI codex outside WindowsApps official package
 Get-Command codex -All -ErrorAction SilentlyContinue | Where-Object {
   $_.Source -and $_.Source -notmatch 'WindowsApps\\OpenAI\.Codex'
 } | ForEach-Object {
   $null = $items.Add([ordered]@{
     name        = 'codex CLI'
     version     = ''
-    kind        = '命令行 CLI 版'
+    kind        = 'cli'
     identifier  = [string]$_.Source
     location    = [string]$_.Source
     is_official = $false
   })
 }
 
-if ($items.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($items) -Compress }
+$json = if ($items.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($items) -Compress }
+[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
 `
 	out, err := hiddenPowerShell(ctx, script).Output()
 	if err != nil {
 		return nil
 	}
-	txt := strings.TrimSpace(string(out))
+	txt := strings.TrimPrefix(strings.TrimSpace(string(decodeBase64UTF8(out))), "\uFEFF")
 	if txt == "" || txt == "null" {
 		return nil
 	}
@@ -315,11 +330,34 @@ if ($items.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($items) -C
 	if err := json.Unmarshal([]byte(txt), &list); err != nil {
 		var single InstalledCodexItem
 		if json.Unmarshal([]byte(txt), &single) == nil && single.Name != "" {
-			return []InstalledCodexItem{single}
+			list = []InstalledCodexItem{single}
+		} else {
+			return nil
 		}
-		return nil
+	}
+	for i := range list {
+		list[i].Kind = mapWindowsKindLabel(list[i].Kind)
 	}
 	return list
+}
+
+func mapWindowsKindLabel(code string) string {
+	switch code {
+	case "official":
+		return "微软商店官方版"
+	case "runtime":
+		return "其他版本运行库 (Runtime)"
+	case "third_party_msix":
+		return "其他/第三方 MSIX 版"
+	case "desktop_installer":
+		return "传统桌面安装版"
+	case "local_dir":
+		return "独立目录版/残留目录"
+	case "cli":
+		return "命令行 CLI 版"
+	default:
+		return code
+	}
 }
 
 // UninstallAllCodex 彻底卸载 Windows 上全部版本的 Codex（官方版、第三方魔改版、历史运行库、传统安装版、CLI 及缓存目录）。
@@ -451,7 +489,8 @@ foreach ($dir in @(
   }
 }
 
-[ordered]@{ removed = @($removed); warnings = @($warnings) } | ConvertTo-Json -Compress
+$json = ([ordered]@{ removed = @($removed); warnings = @($warnings) } | ConvertTo-Json -Compress)
+[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
 `
 	out, err := hiddenPowerShell(ctx, psScript).Output()
 	if err != nil {
@@ -461,7 +500,7 @@ foreach ($dir in @(
 			Removed  []string `json:"removed"`
 			Warnings []string `json:"warnings"`
 		}
-		if json.Unmarshal(out, &parsed) == nil {
+		if json.Unmarshal(decodeBase64UTF8(out), &parsed) == nil {
 			report.RemovedItems = append(report.RemovedItems, parsed.Removed...)
 			report.Warnings = append(report.Warnings, parsed.Warnings...)
 		}

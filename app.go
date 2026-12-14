@@ -1007,10 +1007,10 @@ func (a *App) ApplyLockAndActivate(offlinePkgPath string) (*ActionResult, error)
 
 	codexSt := installer.Detect(ctx)
 	if codexSt.Running {
-		return nil, errors.New("检测到 Codex 正在运行，请先点「关闭 Codex」保存工作，然后再点击启用配置")
+		return nil, errors.New("检测到 Codex 正在运行，请先去左侧「线路与模型设置」点一下「关闭 Codex」，然后再点一键应用配置")
 	}
 	if !codexSt.Installed {
-		return nil, errors.New("尚未安装 Codex 客户端，请先点击「下载并安装 Codex」，在弹出窗口安装完成后再启用配置")
+		return nil, errors.New("尚未安装 Codex 客户端，请先去左侧「线路与模型设置」点「安装包与版本」下载安装，完成后再启用配置")
 	}
 
 	catRes, err := catalog.BuildCatalog(ctx, cfg, chatKey, codexSt.CodexCLIPath)
@@ -1034,7 +1034,7 @@ func (a *App) ApplyLockAndActivate(offlinePkgPath string) (*ActionResult, error)
 	cfg.LastCatalogModelCnt = len(catRes.ModelSlugs)
 	_ = config.Save(cfg)
 
-	msg := fmt.Sprintf("配置已全部生效！已同步 %d 个最新对话模型并启用内置生图/生视频功能，现在点击「启动 / 重启 Codex」即可开始使用。", len(catRes.ModelSlugs))
+	msg := fmt.Sprintf("配置已全部生效！已同步 %d 个最新对话模型，并已自动将生图/生视频技能包与插件装进 Codex 技能目录，现在点击「启动 / 重启 Codex」即可使用。", len(catRes.ModelSlugs))
 	if a.isAdminPrivileged() {
 		msg = fmt.Sprintf("【管理员】系统级防切走锁定已写入（%s）！已同步 %d 个对话模型并注册多媒体 MCP 插件。", cfg.APIV1URL(), len(catRes.ModelSlugs))
 	}

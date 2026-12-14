@@ -176,10 +176,10 @@ export default function App() {
       {
         id: "tour-codex",
         tab: "home",
-        title: "第 1 步：检查或安装官方原版 Codex",
+        title: "第 1 步：检查官方原版 Codex 状态",
         description:
-          "这里显示你的电脑是否已装好官方原版 Codex。如果还没装，或者想选其他版本，点「安装包与版本」就能直接下载到当前目录并自动弹出安装窗口。",
-        tip: "安装完成后记得点右上角「刷新状态」，装好后会自动跟随官方更新。",
+          "这里显示你的电脑是否已装好官方原版 Codex。如果还没装、想下载其他版本、关闭或卸载旧版 Codex，去左侧「线路与模型设置」里的「Codex 客户端管理」就能一键操作。",
+        tip: "安装完成后点右上角「刷新状态」，装好后会自动跟随官方更新。",
       },
       {
         id: "tour-login",
@@ -207,8 +207,8 @@ export default function App() {
         tab: "home",
         title: "第 5 步：点「一键应用配置并启用」",
         description:
-          "回到首页点这个蓝色大按钮，程序会自动按你的对话密钥拉取最新模型、写入配置并装好内置生图/生视频插件（首次会弹一次系统管理员确认，点「是」即可）。",
-        tip: "应用前如果 Codex 正在运行，先点一下红色「关闭 Codex」。",
+          "回到首页点这个蓝色大按钮，程序会自动按你的对话密钥拉取最新模型、写入配置并把内置生图/生视频技能包和插件一并装好（首次会弹一次系统管理员确认，点「是」即可）。",
+        tip: "应用前如果 Codex 正在运行，先去左侧「线路与模型设置」点一下「关闭 Codex」；想单独更新技能包也可以直接点旁边紫蓝色的「安装生图/视频技能包」。",
       },
       {
         id: "tour-launch-shortcuts",
@@ -981,7 +981,7 @@ export default function App() {
             )}
 
             <div className="grid-3">
-              {/* 卡片 1：不管是否已装，始终保留「安装包与版本」入口！ */}
+              {/* 卡片 1：首页仅展示清爽状态；下载/关闭/卸载集中在「线路与模型设置」 */}
               <div className="card" style={{ marginBottom: 0 }} data-tour="tour-codex">
                 <div className="card-title">1. 官方原版 Codex</div>
                 <div style={{ marginBottom: 8, display: "flex", flexWrap: "wrap", gap: 6 }}>
@@ -995,49 +995,16 @@ export default function App() {
                     </span>
                   )}
                 </div>
-                <div style={{ fontSize: 12, color: "#64748b", marginBottom: 10 }}>
-                  {(codex.other_versions_count || 0) > 0
-                    ? "检测到电脑还装有其他版本的 Codex 或历史运行库，如遇冲突或要干净重装，可点「卸载 Codex」一键彻底清理。"
-                    : codex.installed
-                    ? "已就绪！后续自动跟随官方更新，也可随时点下方按版本下载离线包或卸载重装。"
-                    : codex.offline_package_path
-                    ? "当前目录已附带离线包，点下面按钮直接打开安装窗口。"
-                    : "点击下方按钮查看并下载官方安装包到当前目录，下完自动打开安装界面。"}
+                <div style={{ fontSize: 12, color: "#64748b", marginBottom: !codex.installed ? 10 : 0 }}>
+                  {codex.installed
+                    ? "已就绪！后续自动跟随官方更新。如需下载安装包、关闭或卸载 Codex，请前往左侧「线路与模型设置」。"
+                    : "尚未安装官方 Codex，请前往左侧「线路与模型设置」下载安装到本目录。"}
                 </div>
-                <div className="row">
-                  <button
-                    className={`btn btn-sm ${codex.installed ? "" : "btn-primary"}`}
-                    disabled={!!busy}
-                    onClick={openVersionCenter}
-                  >
-                    <Package size={14} /> 安装包与版本
+                {!codex.installed && (
+                  <button className="btn btn-sm btn-primary" onClick={() => setTab("settings")}>
+                    去设置下载安装 <ArrowRight size={13} />
                   </button>
-                  {(codex.installed || (codex.all_installations && codex.all_installations.length > 0)) && (
-                    <button
-                      className="btn btn-sm"
-                      style={{ color: "#b91c1c", borderColor: "#fecaca" }}
-                      disabled={!!busy}
-                      onClick={openUninstallModal}
-                    >
-                      <Trash2 size={13} /> 卸载 Codex
-                    </button>
-                  )}
-                  {codex.running && (
-                    <button
-                      className="btn btn-sm btn-danger"
-                      disabled={!!busy}
-                      onClick={() =>
-                        run("正在正常关闭 Codex（不再重启）...", async () => {
-                          const res = await api.stopCodex();
-                          applyDashboard(res.dashboard);
-                          notify("ok", res.message);
-                        })
-                      }
-                    >
-                      关闭 Codex
-                    </button>
-                  )}
-                </div>
+                )}
               </div>
 
               <div className={`card ${isAdmin ? "card-root" : ""}`} style={{ marginBottom: 0 }}>
@@ -1102,7 +1069,7 @@ export default function App() {
                 <Sparkles size={17} color="#2563eb" /> 快捷操作
               </div>
               <p className="card-sub">
-                配置好对话密钥后点一次「一键应用配置并启用」即可同步最新模型并启用生图/生视频功能；每次改完配置或同步新模型后，直接点「重启 Codex」即可立即生效！
+                「一键应用配置并启用」会自动同步最新模型、写入配置并把生图/生视频技能包一并装进 Codex；你也可以随时单独点醒目的「安装生图/视频技能包」按钮一键安装或刷新技能包！
               </p>
               <div className="row">
                 <button
@@ -1112,6 +1079,14 @@ export default function App() {
                   onClick={handleApplyConfig}
                 >
                   <ShieldCheck size={16} /> 一键应用配置并启用
+                </button>
+                <button
+                  className="btn btn-skill"
+                  disabled={!!busy}
+                  onClick={handleInstallMediaSkill}
+                >
+                  <Sparkles size={16} />
+                  {lock.skill_installed && lock.mcp_registered ? "更新生图/视频技能包 ✓" : "安装生图/视频技能包"}
                 </button>
                 <button
                   className="btn"
@@ -1630,6 +1605,68 @@ export default function App() {
         {/* ==================== 线路与基础设置 ==================== */}
         {tab === "settings" && (
           <>
+            {/* Codex 客户端管理：下载安装包 / 关闭 / 重启 / 彻底卸载 */}
+            <div className="card">
+              <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                <div className="card-title" style={{ margin: 0 }}>
+                  <Package size={17} color="#2563eb" /> Codex 客户端管理（下载、关闭与卸载）
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <span className={`badge ${codex.installed ? "ok" : "warn"}`}>
+                    {codex.installed ? `已安装 v${codex.version || "官方版"}` : "尚未安装"}
+                  </span>
+                  <span className={`badge ${codex.running ? "warn" : "muted"}`}>
+                    {codex.running ? "运行中" : "未运行"}
+                  </span>
+                  {(codex.other_versions_count || 0) > 0 && (
+                    <span className="badge warn">
+                      含 {codex.other_versions_count} 个其他版本/运行库
+                    </span>
+                  )}
+                </div>
+              </div>
+              <p className="card-sub">
+                集中管理官方原版 Codex 的下载与版本切换、正常关闭/重启进程，以及一键彻底卸载其他或第三方版本。
+              </p>
+              <div className="row">
+                <button
+                  className={`btn ${codex.installed ? "" : "btn-primary"}`}
+                  disabled={!!busy}
+                  onClick={openVersionCenter}
+                >
+                  <Download size={15} /> 安装包与版本（下载/升级）
+                </button>
+                <button
+                  className="btn btn-danger"
+                  disabled={!!busy || !codex.running}
+                  onClick={() =>
+                    run("正在正常关闭 Codex（不再重启）...", async () => {
+                      const res = await api.stopCodex();
+                      applyDashboard(res.dashboard);
+                      notify("ok", res.message);
+                    })
+                  }
+                >
+                  关闭 Codex
+                </button>
+                <button
+                  className="btn"
+                  disabled={!!busy || !codex.installed}
+                  onClick={handleRestartCodex}
+                >
+                  <RotateCw size={14} /> 重启 Codex
+                </button>
+                <button
+                  className="btn"
+                  style={{ color: "#b91c1c", borderColor: "#fecaca" }}
+                  disabled={!!busy}
+                  onClick={openUninstallModal}
+                >
+                  <Trash2 size={14} /> 彻底卸载 Codex
+                </button>
+              </div>
+            </div>
+
             <div className="card">
               <div className="card-title">{brand} 专线线路切换</div>
               <p className="card-sub">点击即可在 {brand} 官方提供的线路间切换（自动从站点同步）。</p>
@@ -1764,17 +1801,6 @@ export default function App() {
                   }
                 >
                   保存基础设置
-                </button>
-                <button className="btn" disabled={!!busy} onClick={openVersionCenter}>
-                  <Package size={15} /> 打开 Codex 官方安装包与版本中心
-                </button>
-                <button
-                  className="btn"
-                  style={{ color: "#b91c1c", borderColor: "#fecaca" }}
-                  disabled={!!busy}
-                  onClick={openUninstallModal}
-                >
-                  <Trash2 size={14} /> 彻底卸载全部版本 Codex
                 </button>
               </div>
             </div>
