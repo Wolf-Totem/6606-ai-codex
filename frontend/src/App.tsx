@@ -214,6 +214,7 @@ export default function App() {
   }, [dash, autoCheckedOnce]);
 
   const brand = dash?.site.brand_name || "6606.ai";
+  const isMacOS = dash?.platform === "darwin";
 
   const tourSteps = useMemo<TourStep[]>(
     () => [
@@ -258,11 +259,12 @@ export default function App() {
         id: "tour-launch-shortcuts",
         tab: "home",
         title: "第 6 步：启动 / 重启 Codex，开始使用！",
-        description:
-          "配置生效后，直接点「启动 Codex」或「重启 Codex」就能打开用了！左下角还随时放着中转站官网、文档和线路一键复制快捷键；点右上角关闭会自动收起到桌面右下角系统托盘待命。",
+        description: isMacOS
+          ? "配置生效后，直接点「启动 Codex」或「重启 Codex」就能打开用了！左下角还随时放着中转站官网、文档和线路一键复制快捷键；关闭窗口会默认隐藏到后台保持待命，点击程序坞（Dock）图标即可随时恢复。"
+          : "配置生效后，直接点「启动 Codex」或「重启 Codex」就能打开用了！左下角还随时放着中转站官网、文档和线路一键复制快捷键；点右上角关闭会自动收起到桌面右下角系统托盘待命。",
       },
     ],
-    [brand]
+    [brand, isMacOS]
   );
 
   const run = async (label: string, fn: () => Promise<void>) => {
@@ -643,11 +645,13 @@ export default function App() {
           </div>
 
           <div className="guide-banner" style={{ marginBottom: 0 }}>
-            <strong>打包分发说明：</strong>
+            <strong>打包分发说明（{platformName}）：</strong>
             <div style={{ fontSize: 12.5, marginTop: 6 }}>
               1. 填好上面的域名后，同目录会自动生成 <span className="mono">{site.agent_config_path || "site.json"}</span>（只需一行 <span className="mono">{`{"domain": "https://你的域名"}`}</span>）。
               <br />
-              2. 把本启动器和 <span className="mono">site.json</span> 放在同一文件夹发给用户，用户打开后直接就是您的专属品牌界面！
+              {isMacOS
+                ? "2. Mac 分发建议：右键 CodexLauncher.app →「显示包内容」→ 把改好的 site.json 放进 Contents/Resources/ 后再压缩发给客户，客户拖进「应用程序」也不会丢品牌配置（也可直接把 .app 和 site.json 放同一文件夹打包）。"
+                : "2. 把本启动器和 site.json 放在同一文件夹压缩发给用户，用户打开后直接就是您的专属品牌界面！"}
             </div>
           </div>
         </div>
@@ -1319,11 +1323,17 @@ export default function App() {
                   </span>
                 </div>
                 <p className="step-desc">
-                  支持从定时自动同步的官方版本库按版本下载到当前目录并自动弹出安装窗口，也支持通过微软商店 / 官方直链安装。
+                  {isMacOS
+                    ? "支持从定时自动同步的官方版本库直接下载最新 macOS .dmg 安装包并自动挂载弹出，把里面的 Codex.app 拖进「应用程序」即可。"
+                    : "支持从定时自动同步的官方版本库按版本下载到当前目录并自动弹出安装窗口，也支持通过微软商店 / 官方直链安装。"}
                 </p>
                 <ol className="step-detail-list">
                   <li>点击下方 <strong>「打开安装包与版本中心」</strong>，选择最新版（或你想装的指定版本）点下载。</li>
-                  <li>顶部会出现 <strong>「下载 Codex 中.....」</strong> 实时进度条，下载完自动为您打开官方安装窗口，您点一下 <strong>「安装」</strong> 即可。</li>
+                  <li>
+                    {isMacOS
+                      ? "顶部会出现「下载 Codex 中.....」实时进度条，下载完自动挂载打开 .dmg 窗口，把 Codex.app 拖进右侧「应用程序」文件夹即可。"
+                      : "顶部会出现「下载 Codex 中.....」实时进度条，下载完自动为您打开官方安装窗口，您点一下「安装」即可。"}
+                  </li>
                   <li>装完回到本软件点右上角 <strong>「刷新状态」</strong>，变绿后进入第二步！</li>
                 </ol>
                 <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={openVersionCenter}>
@@ -1849,13 +1859,23 @@ export default function App() {
             {/* 窗口收起托盘 + 开机自启 */}
             <div className="card">
               <div className="card-title">软件运行与开机自启</div>
-              <p className="card-sub">默认点击右上角关闭按钮时收起到桌面右下角系统托盘，开机自动启动也默认处于开启状态。</p>
+              <p className="card-sub">
+                {isMacOS
+                  ? "默认点左上角红叉关闭窗口时隐藏到后台（点击程序坞 Dock 图标随时恢复），开机自动启动也默认处于开启状态。"
+                  : "默认点击右上角关闭按钮时收起到桌面右下角系统托盘，开机自动启动也默认处于开启状态。"}
+              </p>
 
               <div className="toggle-row">
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>关闭窗口时收起到右下角系统托盘（不关闭进程）</div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>
+                    {isMacOS
+                      ? "关闭窗口时隐藏到后台（不退出进程）"
+                      : "关闭窗口时收起到右下角系统托盘（不关闭进程）"}
+                  </div>
                   <div style={{ fontSize: 12, color: "#64748b" }}>
-                    开启后点右上角 × 会隐藏到桌面右下角系统托盘（不占下方任务栏）；点击托盘图标可随时恢复，右键托盘图标可退出程序。
+                    {isMacOS
+                      ? "开启后关闭主窗口不会中断进程，点击底部程序坞（Dock）图标即可随时恢复；需要彻底退出请按 ⌘Q 或在菜单栏选退出。"
+                      : "开启后点右上角 × 会隐藏到桌面右下角系统托盘（不占下方任务栏）；点击托盘图标可随时恢复，右键托盘图标可退出程序。"}
                   </div>
                 </div>
                 <button
@@ -1877,7 +1897,9 @@ export default function App() {
                 <div>
                   <div style={{ fontWeight: 700, fontSize: 13.5 }}>开机自动启动（默认开启）</div>
                   <div style={{ fontSize: 12, color: "#64748b" }}>
-                    电脑开机后自动静默启动并收起到桌面右下角系统托盘，不占任务栏也不打扰使用（无需管理员权限）。
+                    {isMacOS
+                      ? "Mac 开机登录后自动静默启动并保持后台待命（免管理员密码），随时点击程序坞图标打开。"
+                      : "电脑开机后自动静默启动并收起到桌面右下角系统托盘，不占任务栏也不打扰使用（无需管理员权限）。"}
                   </div>
                 </div>
                 <button
@@ -2028,7 +2050,11 @@ export default function App() {
                     <label>服务器兜底离线包下载地址（R2 无法下载时自动切换到此地址）</label>
                     <input
                       className="input"
-                      placeholder={`例如 ${site.site_url}/downloads/codex/ChatGPT-x64.msix`}
+                      placeholder={
+                        isMacOS
+                          ? `例如 ${site.site_url}/downloads/codex/Codex-arm64.dmg`
+                          : `例如 ${site.site_url}/downloads/codex/ChatGPT-x64.msix`
+                      }
                       value={offlineDownloadURL}
                       onChange={(e) => setOfflineDownloadURL(e.target.value)}
                     />

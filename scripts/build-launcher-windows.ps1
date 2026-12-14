@@ -39,7 +39,7 @@ if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 Copy-Item -Force (Join-Path $Root "build\bin\CodexLauncher.exe") (Join-Path $DistDir "CodexLauncher.exe")
 Copy-Item -Force (Join-Path $Root "launcher\site.json") (Join-Path $DistDir "site.json")
-Copy-Item -Force (Join-Path $Root "launcher\使用说明.txt") (Join-Path $DistDir "使用说明.txt")
+Copy-Item -Force (Join-Path $Root "launcher\使用说明-Windows.txt") (Join-Path $DistDir "使用说明.txt")
 
 $ZipPath = Join-Path $Root "build\CodexLauncher-windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }

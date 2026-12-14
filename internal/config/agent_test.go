@@ -35,3 +35,31 @@ func TestNormalizeAgentDomainAndBuildProfile(t *testing.T) {
 		t.Fatalf("unexpected provider id: %s", prof.ProviderID)
 	}
 }
+
+func TestMacOSAgentConfigSearchDirsPriority(t *testing.T) {
+	dirs := agentConfigSearchDirs(
+		"darwin",
+		"/Applications/CodexLauncher.app/Contents/MacOS/CodexLauncher",
+		"/Users/alice",
+		"/tmp",
+	)
+	if len(dirs) < 4 {
+		t.Fatalf("expected at least 4 macOS search dirs, got: %v", dirs)
+	}
+	// 1) 同级目录（优先外部修改与写入）
+	if !strings.HasSuffix(strings.ReplaceAll(dirs[0], "\\", "/"), "/Applications") {
+		t.Fatalf("expected app parent first, got: %v", dirs)
+	}
+	// 2) .app 包内 Contents/Resources（拖进应用程序或 App Translocation 也不丢配置）
+	if !strings.HasSuffix(strings.ReplaceAll(dirs[1], "\\", "/"), "/Applications/CodexLauncher.app/Contents/Resources") {
+		t.Fatalf("expected Contents/Resources second, got: %v", dirs)
+	}
+	// 3) Contents/MacOS 兼容旧版
+	if !strings.HasSuffix(strings.ReplaceAll(dirs[2], "\\", "/"), "/Applications/CodexLauncher.app/Contents/MacOS") {
+		t.Fatalf("expected Contents/MacOS third, got: %v", dirs)
+	}
+	// 4) 用户 Application Support 只读降级目录
+	if !strings.Contains(strings.ReplaceAll(dirs[3], "\\", "/"), "Library/Application Support/CodexLauncher") {
+		t.Fatalf("expected Application Support fourth, got: %v", dirs)
+	}
+}

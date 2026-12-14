@@ -41,11 +41,11 @@
 
 ### 1. 6606 Codex 专属管家（主站版，免配置）
 - **Windows**：运行 `.\scripts\build-windows.ps1`，产出 `build\bin\6606Codex.exe`
-- **macOS**：运行 `./scripts/build-macos.sh arm64`（或 `amd64`），产出 `build/6606Codex-macos-*.dmg`
+- **macOS**：运行 `./scripts/build-macos.sh arm64`（或 `amd64`），产出 `build/6606Codex-macos-*.dmg`（内置 `6606Codex.app`、`Applications` 拖拽快捷方式与 macOS 专属 `使用说明.txt`）
 
 ### 2. Codex 启动器（通用版，同目录 `site.json` 填一行域名）
-- **Windows**：运行 `.\scripts\build-launcher-windows.ps1`，产出 `build\codex-launcher-windows-x64\` 与 `build\CodexLauncher-windows-x64.zip`（含 `CodexLauncher.exe` + `site.json` + `使用说明.txt`）
-- **macOS**：运行 `./scripts/build-launcher-macos.sh arm64`（或 `amd64`），产出 `build/CodexLauncher-macos-*.zip`
+- **Windows**：运行 `.\scripts\build-launcher-windows.ps1`，产出 `build\codex-launcher-windows-x64\` 与 `build\CodexLauncher-windows-x64.zip`（含 `CodexLauncher.exe` + `site.json` + Windows 专属 `使用说明.txt`）
+- **macOS**：运行 `./scripts/build-launcher-macos.sh arm64`（或 `amd64`），产出 `build/CodexLauncher-macos-*.zip`（含 `CodexLauncher.app` + `site.json` + macOS 专属 `使用说明.txt`，亦支持把 `site.json` 放进 `CodexLauncher.app/Contents/Resources/site.json` 以便直接拖入「应用程序」）
 - **`site.json` 只需改这一行**：
   ```json
   {

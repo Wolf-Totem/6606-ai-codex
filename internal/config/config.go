@@ -229,21 +229,52 @@ func BuildAgentProfile(domainRaw, cfgPath, customOfflineURL string) (RuntimeProf
 	}, nil
 }
 
-// FindOrDefaultAgentConfigPath 在软件同目录（含 macOS .app 同级目录）与当前工作目录查找 site.json（向下兼容 agent.json）。
-func FindOrDefaultAgentConfigPath() (foundPath string, defaultWritePath string) {
-	fileNames := []string{"site.json", "agent.json"}
-	dirs := make([]string, 0, 4)
-	if exe, err := os.Executable(); err == nil {
-		exeDir := filepath.Dir(exe)
-		dirs = append(dirs, exeDir)
-		if runtime.GOOS == "darwin" && strings.Contains(exeDir, ".app/Contents/MacOS") {
-			appParent := filepath.Dir(filepath.Dir(filepath.Dir(exeDir)))
-			dirs = append(dirs, appParent)
+// agentConfigSearchDirs 计算 site.json 的查找顺序：
+// macOS 上优先查找与 .app 同级目录（方便外部编辑），其次查找 .app/Contents/Resources（拖进「应用程序」或 App Translocation 均不丢配置），
+// 再查找 Contents/MacOS、~/Library/Application Support/CodexLauncher 与当前工作目录。
+func agentConfigSearchDirs(goos, exePath, homeDir, wd string) []string {
+	dirs := make([]string, 0, 5)
+	addDir := func(d string) {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			return
+		}
+		for _, existing := range dirs {
+			if existing == d {
+				return
+			}
+		}
+		dirs = append(dirs, d)
+	}
+
+	if exePath != "" {
+		exeDir := filepath.Dir(exePath)
+		normalizedExeDir := strings.ReplaceAll(exeDir, "\\", "/")
+		if goos == "darwin" && strings.Contains(normalizedExeDir, ".app/Contents/MacOS") {
+			contentsDir := filepath.Dir(exeDir)
+			appBundleDir := filepath.Dir(contentsDir)
+			appParent := filepath.Dir(appBundleDir)
+			addDir(appParent)
+			addDir(filepath.Join(contentsDir, "Resources"))
+			addDir(exeDir)
+		} else {
+			addDir(exeDir)
 		}
 	}
-	if wd, err := os.Getwd(); err == nil {
-		dirs = append(dirs, wd)
+	if goos == "darwin" && strings.TrimSpace(homeDir) != "" {
+		addDir(filepath.Join(homeDir, "Library", "Application Support", "CodexLauncher"))
 	}
+	addDir(wd)
+	return dirs
+}
+
+// FindOrDefaultAgentConfigPath 查找 site.json（向下兼容 agent.json）并返回默认写入路径。
+func FindOrDefaultAgentConfigPath() (foundPath string, defaultWritePath string) {
+	fileNames := []string{"site.json", "agent.json"}
+	exePath, _ := os.Executable()
+	homeDir, _ := os.UserHomeDir()
+	wd, _ := os.Getwd()
+	dirs := agentConfigSearchDirs(runtime.GOOS, exePath, homeDir, wd)
 
 	for _, dir := range dirs {
 		for _, fn := range fileNames {
@@ -283,6 +314,21 @@ func SaveAgentConfigFile(targetPath string, fileCfg AgentFileConfig) error {
 	data, err := json.MarshalIndent(fileCfg, "", "  ")
 	if err != nil {
 		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err == nil {
+		if err := os.WriteFile(targetPath, append(data, '\n'), 0o644); err == nil {
+			return nil
+		}
+	}
+	// macOS 若 .app 处于只读镜像或 App Translocation 路径，自动降级保存到用户 Application Support 目录
+	if runtime.GOOS == "darwin" {
+		if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+			fallback := filepath.Join(homeDir, "Library", "Application Support", "CodexLauncher", "site.json")
+			if err := os.MkdirAll(filepath.Dir(fallback), 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(fallback, append(data, '\n'), 0o644)
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return err

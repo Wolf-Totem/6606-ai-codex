@@ -42,7 +42,7 @@ if [ -f "$PLIST" ]; then
 fi
 
 cp "$ROOT/launcher/site.json" "$DIST_DIR/site.json"
-cp "$ROOT/launcher/使用说明.txt" "$DIST_DIR/使用说明.txt"
+cp "$ROOT/launcher/使用说明-macOS.txt" "$DIST_DIR/使用说明.txt"
 
 ZIP_PATH="$ROOT/build/CodexLauncher-macos-${ARCH}.zip"
 rm -f "$ZIP_PATH"

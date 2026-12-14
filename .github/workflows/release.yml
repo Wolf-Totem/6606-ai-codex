@@ -104,9 +104,17 @@ jobs:
             printf '%s\n' \
               '官网主站：https://www.6606.ai' \
               '' \
-              '包含两套开箱即用安装包（Windows x64 / macOS Apple Silicon / macOS Intel）：' \
-              '- **6606Codex-windows-x64.exe** / **6606Codex-macos-*.dmg**：6606.ai 主站版（免配置，直接登录使用）' \
-              '- **CodexLauncher-windows-x64.zip** / **CodexLauncher-macos-*.zip**：通用 **Codex 启动器**（内置 site.json，只需改一行域名即可自动同步任意站点品牌、Logo、文档和线路）' \
+              '### 一、下载对应系统安装包' \
+              '- **Windows 64 位**：' \
+              '  - `6606Codex-windows-x64.exe`：6606.ai 主站版（免配置，直接登录使用）' \
+              '  - `CodexLauncher-windows-x64.zip`：通用 **Codex 启动器**（含 `site.json` + Windows 专属使用说明）' \
+              '- **macOS 苹果电脑（M1/M2/M3/M4 苹果芯片选 `arm64`，老款 Intel 芯片选 `amd64`）**：' \
+              '  - `6606Codex-macos-arm64.dmg` / `6606Codex-macos-amd64.dmg`：6606.ai 主站版（打开拖入「应用程序」，内置 macOS 专属使用说明）' \
+              '  - `CodexLauncher-macos-arm64.zip` / `CodexLauncher-macos-amd64.zip`：通用 **Codex 启动器**（含 `site.json` + macOS 专属使用说明，支持放 `.app` 同级目录或包内 `Contents/Resources/site.json`）' \
+              '' \
+              '### 二、未签名软件首次打开放行方法' \
+              '- **Windows**：首次双击若弹蓝色安全提示，点 **「更多信息」→「仍要运行」** 即可。' \
+              '- **macOS**：首次双击若提示「Apple 无法验证…」，点 **「完成」** → 打开 **「系统设置 → 隐私与安全性」** 滑到底部点 **「仍要打开」**；或在终端运行 `xattr -cr /Applications/6606Codex.app`（启动器同理将 `CodexLauncher.app` 拖进终端执行 `xattr -cr `）。' \
               > release-notes.md
             gh release create "${TAG}" --title "6606.ai Codex 管家 & Codex 启动器 ${TAG}" --notes-file release-notes.md --latest
           fi
