@@ -29,8 +29,9 @@ pnpm run build
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 Pop-Location
 
-Write-Host "[4/4] 打包单文件 Windows 桌面程序 6606Codex.exe ..." -ForegroundColor Cyan
-wails build -clean -platform windows/amd64 -s -trimpath -ldflags="-s -w"
+$AppVer = if ($Env:APP_VERSION) { $Env:APP_VERSION.TrimStart('v') } else { ((Get-Content (Join-Path $Root "wails.json") -Raw) | ConvertFrom-Json).info.productVersion }
+Write-Host "[4/4] 打包单文件 Windows 桌面程序 6606Codex.exe (v$AppVer) ..." -ForegroundColor Cyan
+wails build -clean -platform windows/amd64 -s -trimpath -ldflags="-s -w -X main.appVersion=$AppVer"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $OutExe = Join-Path $Root "build\bin\6606Codex.exe"

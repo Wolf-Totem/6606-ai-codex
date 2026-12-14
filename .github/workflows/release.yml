@@ -27,11 +27,15 @@ jobs:
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
       - name: Build Main Edition (Windows x64)
         shell: pwsh
+        env:
+          APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: |
           .\scripts\build-windows.ps1
           Copy-Item -Force build\bin\6606Codex.exe build\6606Codex-windows-x64.exe
       - name: Build Codex Launcher (Windows x64)
         shell: pwsh
+        env:
+          APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: .\scripts\build-launcher-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
@@ -59,11 +63,15 @@ jobs:
       - name: Install Wails CLI
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
       - name: Build Main Edition (macOS ${{ matrix.arch }})
+        env:
+          APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: |
           export PATH="$HOME/go/bin:$PATH"
           chmod +x scripts/build-macos.sh
           ./scripts/build-macos.sh "${{ matrix.arch }}"
       - name: Build Codex Launcher (macOS ${{ matrix.arch }})
+        env:
+          APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: |
           export PATH="$HOME/go/bin:$PATH"
           chmod +x scripts/build-launcher-macos.sh
@@ -97,12 +105,104 @@ jobs:
               '官网主站：https://www.6606.ai' \
               '' \
               '包含两套开箱即用安装包（Windows x64 / macOS Apple Silicon / macOS Intel）：' \
-              '- **6606Codex-windows-x64.exe** / **6606Codex-macos-*.dmg**：6606.ai 主站专版（免配置，直接登录使用）' \
+              '- **6606Codex-windows-x64.exe** / **6606Codex-macos-*.dmg**：6606.ai 主站版（免配置，直接登录使用）' \
               '- **CodexLauncher-windows-x64.zip** / **CodexLauncher-macos-*.zip**：通用 **Codex 启动器**（内置 site.json，只需改一行域名即可自动同步任意站点品牌、Logo、文档和线路）' \
               > release-notes.md
-            gh release create "${TAG}" --title "6606 Codex 专属管家 & Codex 启动器 ${TAG}" --notes-file release-notes.md
+            gh release create "${TAG}" --title "6606.ai Codex 管家 & Codex 启动器 ${TAG}" --notes-file release-notes.md --latest
           fi
           while IFS= read -r f; do
             [ -f "$f" ] || continue
             gh release upload "${TAG}" "$f" --clobber
           done < <(find release-assets -type f | sort)
+
+      - name: Generate app-manifest.json & upload installers to Cloudflare R2 (for in-app auto-update)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${R2_BUCKET}" ] || [ -z "${AWS_ACCESS_KEY_ID}" ] || [ -z "${R2_ENDPOINT}" ]; then
+            echo "未配置 R2 Secrets，跳过 R2 自动更新包上传"
+            exit 0
+          fi
+
+          # 提取本次 GitHub Release 的更新说明写入 app-manifest.json
+          gh release view "${TAG}" --json body --jq '.body' > release-body.txt 2>/dev/null || echo "新版本 ${TAG} 已发布，优化体验并修复已知问题。" > release-body.txt
+
+          python3 - <<'PY'
+          import hashlib, json, os, time
+
+          ver = os.environ["TAG"].lstrip("vV")
+          r2_base = (os.environ.get("R2_PUBLIC_URL") or "https://dl.6606.ai").rstrip("/")
+          url_prefix = r2_base + "/app"
+          fallback_prefix = "https://www.6606.ai/downloads/app"
+          now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+
+          try:
+              notes = open("release-body.txt", "r", encoding="utf-8").read().strip()
+          except Exception:
+              notes = f"新版本 v{ver} 已发布。"
+
+          spec_map = {
+              "6606Codex-windows-x64.exe": ("main", "windows", "amd64"),
+              "6606Codex-macos-arm64.dmg": ("main", "darwin", "arm64"),
+              "6606Codex-macos-amd64.dmg": ("main", "darwin", "amd64"),
+              "CodexLauncher-windows-x64.zip": ("agent", "windows", "amd64"),
+              "CodexLauncher-macos-arm64.zip": ("agent", "darwin", "arm64"),
+              "CodexLauncher-macos-amd64.zip": ("agent", "darwin", "amd64"),
+          }
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          assets = []
+          for root, _, files in os.walk("release-assets"):
+              for fn in sorted(files):
+                  if fn not in spec_map:
+                      continue
+                  fp = os.path.join(root, fn)
+                  edition, platform, arch = spec_map[fn]
+                  assets.append({
+                      "edition": edition,
+                      "platform": platform,
+                      "arch": arch,
+                      "filename": fn,
+                      "url": f"{url_prefix}/{fn}",
+                      "fallback_url": f"{fallback_prefix}/{fn}",
+                      "sha256": sha256_file(fp),
+                      "size_mb": round(os.path.getsize(fp) / (1024 * 1024), 2),
+                  })
+
+          manifest = {
+              "version": ver,
+              "released_at": now,
+              "notes": notes,
+              "force": False,
+              "assets": assets,
+          }
+          with open("app-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          print("Built app-manifest.json with", len(assets), "assets for v" + ver)
+          PY
+
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            name="$(basename "$f")"
+            echo "Uploading ${name} to s3://${R2_BUCKET}/app/${name} ..."
+            aws s3 cp "$f" "s3://${R2_BUCKET}/app/${name}" --endpoint-url "${R2_ENDPOINT}" --cache-control "no-cache, max-age=300"
+          done < <(find release-assets -type f | sort)
+
+          aws s3 cp app-manifest.json "s3://${R2_BUCKET}/app/app-manifest.json" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/json; charset=utf-8" \
+            --cache-control "no-cache, max-age=60"
+          echo "Published app-manifest.json & all installers to R2 successfully!"

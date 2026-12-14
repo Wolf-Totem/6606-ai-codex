@@ -29,8 +29,9 @@ pnpm run build
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 Pop-Location
 
-Write-Host "[4/4] 打包 Windows 版 Codex 启动器 (CodexLauncher.exe) ..." -ForegroundColor Cyan
-wails build -platform windows/amd64 -s -trimpath -o CodexLauncher.exe -ldflags="-s -w -X main.buildEdition=agent"
+$AppVer = if ($Env:APP_VERSION) { $Env:APP_VERSION.TrimStart('v') } else { ((Get-Content (Join-Path $Root "wails.json") -Raw) | ConvertFrom-Json).info.productVersion }
+Write-Host "[4/4] 打包 Windows 版 Codex 启动器 (CodexLauncher.exe v$AppVer) ..." -ForegroundColor Cyan
+wails build -platform windows/amd64 -s -trimpath -o CodexLauncher.exe -ldflags="-s -w -X main.buildEdition=agent -X main.appVersion=$AppVer"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $DistDir = Join-Path $Root "build\codex-launcher-windows-x64"

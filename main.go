@@ -17,6 +17,9 @@ import (
 // buildEdition 通过编译参数 -ldflags "-X main.buildEdition=agent" 切换为主站版（main）或 Codex 启动器版（agent）。
 var buildEdition = "main"
 
+// appVersion 通过编译参数 -ldflags "-X main.appVersion=1.0.4" 在发版时自动注入。
+var appVersion = "1.0.4"
+
 //go:embed all:frontend/dist
 var frontendAssets embed.FS
 
@@ -63,7 +66,7 @@ func main() {
 		aboutMsg = "Codex 启动器：官方原版安装、模型自动同步与内置生图生视频助手"
 	}
 
-	app := NewApp(edition, autoStarted)
+	app := NewApp(edition, appVersion, autoStarted)
 	err := wails.Run(&options.App{
 		Title:     windowTitle,
 		Width:     1100,

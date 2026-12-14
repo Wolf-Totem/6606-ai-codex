@@ -332,6 +332,6 @@ jobs:
 
           aws s3 cp codex-manifest.json "s3://${R2_BUCKET}/codex/codex-manifest.json" \
             --endpoint-url "${R2_ENDPOINT}" \
-            --content-type "application/json" \
+            --content-type "application/json; charset=utf-8" \
             --cache-control "no-cache, max-age=60"
           echo "Manifest uploaded to R2 successfully!"

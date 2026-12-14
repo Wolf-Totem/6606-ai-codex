@@ -38,6 +38,8 @@ import {
   InstalledCodexItem,
   MediaSettings,
   UninstallReport,
+  UpdateCheckResult,
+  UpdateProgress,
 } from "./api";
 import TourOverlay, { TourStep } from "./TourOverlay";
 
@@ -77,6 +79,13 @@ export default function App() {
   const [scanningCodex, setScanningCodex] = useState(false);
   const [uninstallDeepClean, setUninstallDeepClean] = useState(false);
   const [uninstallReport, setUninstallReport] = useState<UninstallReport | null>(null);
+
+  // 软件自身自动检查更新与弹窗提醒
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [autoCheckedOnce, setAutoCheckedOnce] = useState(false);
 
   // Codex 启动器首次未配置 site.json 时的域名输入
   const [siteDomainInput, setSiteDomainInput] = useState("");
@@ -158,16 +167,41 @@ export default function App() {
 
   useEffect(() => {
     refresh();
-    const off = api.onDownloadProgress((p) => {
+    const offDl = api.onDownloadProgress((p) => {
       setDlProgress(p);
       if (p.status === "done") {
         refresh();
       }
     });
+    const offUpd = api.onAppUpdateProgress((p) => {
+      setUpdateProgress(p);
+    });
     return () => {
-      if (typeof off === "function") off();
+      if (typeof offDl === "function") offDl();
+      if (typeof offUpd === "function") offUpd();
     };
   }, []);
+
+  // 启动后静默自动检查软件新版本（若未关闭自动检测且未跳过该版本，自动弹窗提醒）
+  useEffect(() => {
+    if (!dash || autoCheckedOnce) return;
+    setAutoCheckedOnce(true);
+    if (dash.config.auto_check_update === false) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.checkAppUpdate(false);
+        if (res.has_update) {
+          setUpdateInfo(res);
+          if (!res.skipped) {
+            setUpdateModalOpen(true);
+          }
+        }
+      } catch {
+        // 静默忽略启动期临时网络波动，不打扰使用
+      }
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [dash, autoCheckedOnce]);
 
   const brand = dash?.site.brand_name || "6606.ai";
 
@@ -275,6 +309,55 @@ export default function App() {
       applyDashboard(res.dashboard);
       notify("ok", res.message, true);
     });
+
+  const handleManualCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateProgress(null);
+    try {
+      const res = await api.checkAppUpdate(true);
+      setUpdateInfo(res);
+      if (res.error) {
+        notify("warn", res.error);
+      } else if (res.has_update) {
+        setUpdateModalOpen(true);
+      } else {
+        notify("ok", `当前已是最新版本 v${res.current_version}，无需更新！`);
+      }
+    } catch (e: any) {
+      notify("err", String(e?.message || e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleDownloadAndInstallUpdate = () =>
+    run("正在下载新版本并准备自动重启更新...", async () => {
+      setUpdateProgress({
+        status: "downloading",
+        percent: 0,
+        downloaded_mb: 0,
+        total_mb: 0,
+        speed_mb: 0,
+        message: "正在连接 R2 加速节点下载新版本...",
+      });
+      try {
+        const res = await api.downloadAndInstallAppUpdate();
+        notify("ok", res.message);
+      } catch (e) {
+        setUpdateProgress(null);
+        throw e;
+      }
+    });
+
+  const handleSkipUpdate = () => {
+    if (!updateInfo) return;
+    run("正在记录跳过该版本...", async () => {
+      const res = await api.skipAppUpdateVersion(updateInfo.latest_version);
+      applyDashboard(res.dashboard);
+      setUpdateModalOpen(false);
+      notify("ok", res.message);
+    });
+  };
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -491,6 +574,7 @@ export default function App() {
   const adminBadgeLabel = isLauncherEdition ? "站长管理员" : "Root 管理员";
   const appTitle = isLauncherEdition ? `${brand} · Codex 启动器` : "6606.ai Codex 管家";
   const minimizeOnClose = cfg.minimize_on_close !== false;
+  const autoCheckUpdate = cfg.auto_check_update !== false;
 
   // Codex 启动器版若尚未配置 site.json 域名，展示极简的一行域名配置页（零“代理商”字眼）
   if (isLauncherEdition && !site.agent_configured) {
@@ -821,6 +905,26 @@ export default function App() {
           <div style={{ marginTop: 3 }}>
             接入状态：{setupReady ? "🟢 已就绪" : "🟡 待配置"}
           </div>
+          <div style={{ marginTop: 3, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span>当前版本：v{dash.app_version || "1.0.4"}</span>
+            {updateInfo?.has_update && (
+              <button
+                style={{
+                  border: "none",
+                  background: "rgba(37,99,235,0.28)",
+                  color: "#93c5fd",
+                  borderRadius: 999,
+                  padding: "1px 7px",
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+                onClick={() => setUpdateModalOpen(true)}
+              >
+                有新版 v{updateInfo.latest_version}
+              </button>
+            )}
+          </div>
         </div>
       </aside>
 
@@ -843,6 +947,11 @@ export default function App() {
             </p>
           </div>
           <div className="row">
+            {updateInfo?.has_update && (
+              <button className="btn btn-sm btn-primary" onClick={() => setUpdateModalOpen(true)}>
+                <Download size={14} /> 发现新版 v{updateInfo.latest_version}
+              </button>
+            )}
             <button className="btn btn-sm" onClick={handleStartTour}>
               <Sparkles size={14} color="#2563eb" /> 一步步引导
             </button>
@@ -1717,7 +1826,7 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="toggle-row" style={{ marginBottom: 0 }}>
+              <div className="toggle-row">
                 <div>
                   <div style={{ fontWeight: 700, fontSize: 13.5 }}>开机自动启动（默认开启）</div>
                   <div style={{ fontSize: 12, color: "#64748b" }}>
@@ -1737,6 +1846,39 @@ export default function App() {
                 >
                   {dash.auto_start_enabled ? "已开启" : "未开启"}
                 </button>
+              </div>
+
+              <div className="toggle-row" style={{ marginBottom: 0 }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>
+                    启动时自动检查软件更新（当前版本 v{dash.app_version || "1.0.4"}）
+                  </div>
+                  <div style={{ fontSize: 12, color: "#64748b" }}>
+                    优先从 R2 加速节点检测新版并弹窗提醒，一键下载后自动替换重启（所有密钥和 site.json 均完整保留）。
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 8, flexShrink: 0 }}>
+                  <button
+                    className="btn btn-sm"
+                    disabled={!!busy || checkingUpdate}
+                    onClick={handleManualCheckUpdate}
+                  >
+                    <RefreshCw size={13} /> {checkingUpdate ? "检查中..." : "立即检查更新"}
+                  </button>
+                  <button
+                    className={`btn btn-sm ${autoCheckUpdate ? "btn-primary" : ""}`}
+                    disabled={!!busy}
+                    onClick={() =>
+                      run("正在保存更新设置...", async () => {
+                        const res = await api.setAutoCheckUpdate(!autoCheckUpdate);
+                        applyDashboard(res.dashboard);
+                        notify("ok", res.message);
+                      })
+                    }
+                  >
+                    {autoCheckUpdate ? "自动提醒已开" : "自动提醒已关"}
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -2162,6 +2304,94 @@ export default function App() {
                   onClick={handleUninstallCodex}
                 >
                   <Trash2 size={14} /> 确认彻底卸载全部 Codex
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* ==================== 发现软件新版本自动更新弹窗 ==================== */}
+      {updateModalOpen && updateInfo && updateInfo.has_update && (
+        <div
+          className="modal-mask"
+          onClick={() => {
+            if (!busy && !updateInfo.force) setUpdateModalOpen(false);
+          }}
+        >
+          <div className="modal-card" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+              <div className="card-title" style={{ margin: 0, fontSize: 18 }}>
+                <Sparkles size={20} color="#2563eb" /> 发现新版本 v{updateInfo.latest_version}！
+              </div>
+              {!updateInfo.force && (
+                <button className="btn btn-sm" disabled={!!busy} onClick={() => setUpdateModalOpen(false)}>
+                  <X size={14} /> 稍后提醒
+                </button>
+              )}
+            </div>
+
+            <div className="row" style={{ gap: 8, marginBottom: 12 }}>
+              <span className="badge muted">当前 v{updateInfo.current_version}</span>
+              <span style={{ color: "#64748b", fontSize: 12 }}>→</span>
+              <span className="badge ok">最新 v{updateInfo.latest_version}</span>
+              {updateInfo.source_label && <span className="badge info">{updateInfo.source_label}</span>}
+              {updateInfo.size_mb > 0 && <span className="badge muted">{updateInfo.size_mb.toFixed(1)} MB</span>}
+            </div>
+
+            <div
+              style={{
+                background: "#f8fafc",
+                border: "1px solid #e2e8f0",
+                borderRadius: 10,
+                padding: "12px 14px",
+                marginBottom: 14,
+                fontSize: 13,
+                lineHeight: 1.65,
+                color: "#334155",
+                whiteSpace: "pre-wrap",
+                maxHeight: 220,
+                overflowY: "auto",
+              }}
+            >
+              {updateInfo.notes || "优化体验并修复已知问题，建议立即更新到最新版本。"}
+            </div>
+
+            {updateProgress && (
+              <div className="download-box" style={{ marginBottom: 14 }}>
+                <div className="row" style={{ justifyContent: "space-between" }}>
+                  <strong style={{ color: "#1d4ed8", fontSize: 13.5 }}>{updateProgress.message}</strong>
+                  <span style={{ fontSize: 12, color: "#1e40af", fontWeight: 600 }}>
+                    {updateProgress.percent > 0 ? `${updateProgress.percent.toFixed(1)}%` : ""}
+                    {updateProgress.speed_mb > 0 ? ` · ${updateProgress.speed_mb.toFixed(1)} MB/s` : ""}
+                  </span>
+                </div>
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${Math.max(5, updateProgress.percent)}%` }} />
+                </div>
+              </div>
+            )}
+
+            <div style={{ fontSize: 12, color: "#64748b", marginBottom: 14 }}>
+              💡 自动更新优先走 R2 加速下载（异常自动切服务器），只替换主程序文件，你的加密密钥、模型设置与{" "}
+              <span className="mono">site.json</span> 全部完整保留。
+            </div>
+
+            <div className="row" style={{ justifyContent: "space-between" }}>
+              <div>
+                {!updateInfo.force && (
+                  <button className="btn btn-sm" disabled={!!busy} onClick={handleSkipUpdate}>
+                    跳过此版本
+                  </button>
+                )}
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                {!updateInfo.force && (
+                  <button className="btn" disabled={!!busy} onClick={() => setUpdateModalOpen(false)}>
+                    稍后提醒
+                  </button>
+                )}
+                <button className="btn btn-primary" disabled={!!busy} onClick={handleDownloadAndInstallUpdate}>
+                  <Download size={15} /> 立即下载并自动更新
                 </button>
               </div>
             </div>

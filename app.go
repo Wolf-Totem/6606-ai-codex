@@ -20,6 +20,7 @@ import (
 	"github.com/6606ai/6606codex/internal/mcpserver"
 	"github.com/6606ai/6606codex/internal/secret"
 	"github.com/6606ai/6606codex/internal/tray"
+	"github.com/6606ai/6606codex/internal/updater"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -28,15 +29,20 @@ const roleRootUser = 100
 type App struct {
 	ctx            context.Context
 	edition        config.Edition
+	appVersion     string
 	client         *api6606.Client
 	agentInitError string
 	autoStarted    bool
 	allowQuit      bool
 	tray           tray.Controller
 	trayNotified   bool
+	lastUpdateInfo *updater.UpdateCheckResult
 }
 
-func NewApp(edition config.Edition, autoStarted bool) *App {
+func NewApp(edition config.Edition, version string, autoStarted bool) *App {
+	if strings.TrimSpace(version) == "" {
+		version = "1.0.4"
+	}
 	if edition == config.EditionAgent {
 		config.SetActiveProfile(config.RuntimeProfile{
 			Edition:      config.EditionAgent,
@@ -49,6 +55,7 @@ func NewApp(edition config.Edition, autoStarted bool) *App {
 	}
 	return &App{
 		edition:     edition,
+		appVersion:  strings.TrimPrefix(strings.TrimSpace(version), "v"),
 		client:      api6606.NewClient(),
 		autoStarted: autoStarted,
 	}
@@ -243,6 +250,7 @@ type DashboardState struct {
 	IsRoot           bool                  `json:"is_root"`
 	UserRole         int                   `json:"user_role"`
 	AutoStartEnabled bool                  `json:"auto_start_enabled"`
+	AppVersion       string                `json:"app_version"`
 	Platform         string                `json:"platform"`
 }
 
@@ -288,8 +296,11 @@ func (a *App) GetDashboard() DashboardState {
 		viewCfg.OfflineDownloadURL = ""
 		viewCfg.ManifestURL = ""
 		viewLock = lockpolicy.LockStatus{
+			MCPBinaryReady: lockSt.MCPBinaryReady,
 			MCPRegistered:  lockSt.MCPRegistered,
 			SkillInstalled: lockSt.SkillInstalled,
+			SkillPaths:     lockSt.SkillPaths,
+			MCPBinaryPath:  lockSt.MCPBinaryPath,
 			CatalogExists:  lockSt.CatalogExists,
 		}
 	}
@@ -315,6 +326,7 @@ func (a *App) GetDashboard() DashboardState {
 		IsRoot:           admin,
 		UserRole:         userRole,
 		AutoStartEnabled: autostart.IsEnabled(),
+		AppVersion:       a.appVersion,
 		Platform:         runtime.GOOS,
 	}
 }
@@ -639,6 +651,110 @@ func (a *App) SetAutoStart(enabled bool) (*ActionResult, error) {
 	msg := "已开启开机自动启动（开机后自动隐藏在右下角系统托盘，不打扰使用）。"
 	if !enabled {
 		msg = "已关闭开机自动启动。"
+	}
+	return &ActionResult{
+		Success:   true,
+		Message:   msg,
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
+// CheckAppUpdate 检查本软件（主站版或 Codex 启动器）是否有新版本，优先从 R2 加速节点拉取清单。
+func (a *App) CheckAppUpdate(ignoreSkipped bool) updater.UpdateCheckResult {
+	cfg, _ := config.Load()
+	skipped := cfg.SkippedUpdateVersion
+	if ignoreSkipped {
+		skipped = ""
+	}
+	res := updater.CheckForUpdate(a.bgCtx(), a.appVersion, a.edition, skipped)
+	if res.HasUpdate {
+		cp := res
+		a.lastUpdateInfo = &cp
+	}
+	return res
+}
+
+// DownloadAndInstallAppUpdate 下载最新软件版本（R2 优先 + 服务器自动兜底），校验哈希后自动替换并重启本程序。
+func (a *App) DownloadAndInstallAppUpdate() (*ActionResult, error) {
+	ctx := a.bgCtx()
+	info := updater.CheckForUpdate(ctx, a.appVersion, a.edition, "")
+	if !info.HasUpdate && a.lastUpdateInfo != nil && a.lastUpdateInfo.HasUpdate {
+		info = *a.lastUpdateInfo
+	}
+	if !info.HasUpdate || strings.TrimSpace(info.DownloadURL) == "" {
+		return &ActionResult{
+			Success:   true,
+			Message:   fmt.Sprintf("当前已是最新版本 v%s，无需更新。", a.appVersion),
+			Dashboard: a.GetDashboard(),
+		}, nil
+	}
+
+	emit := func(p updater.UpdateProgress) {
+		if a.ctx != nil {
+			wailsRuntime.EventsEmit(a.ctx, "app:update-progress", p)
+		}
+	}
+
+	pkgPath, err := updater.DownloadAndVerify(ctx, info, emit)
+	if err != nil {
+		return nil, err
+	}
+
+	emit(updater.UpdateProgress{
+		Status:  "applying",
+		Percent: 100,
+		Message: "校验通过！正在为您安装新版本并重启...",
+	})
+	needQuit, msg, err := updater.ApplyDownloadedUpdate(pkgPath)
+	if err != nil {
+		emit(updater.UpdateProgress{Status: "error", Message: err.Error()})
+		return nil, err
+	}
+
+	emit(updater.UpdateProgress{
+		Status:  "done",
+		Percent: 100,
+		Message: msg,
+	})
+	if needQuit {
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			a.QuitApp()
+		}()
+	}
+
+	return &ActionResult{
+		Success:   true,
+		Message:   msg,
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
+// SkipAppUpdateVersion 记住用户跳过的版本号，下次启动不再对同一版本弹窗（有更新的版本时仍会自动提醒）。
+func (a *App) SkipAppUpdateVersion(version string) (*ActionResult, error) {
+	cfg, _ := config.Load()
+	cfg.SkippedUpdateVersion = strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if err := config.Save(cfg); err != nil {
+		return nil, err
+	}
+	return &ActionResult{
+		Success:   true,
+		Message:   fmt.Sprintf("已跳过 v%s 更新提醒（以后发布更新的版本时会再次提醒，也可在设置里随时手动检查更新）。", cfg.SkippedUpdateVersion),
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
+// SetAutoCheckUpdate 开关「启动时自动检查软件更新」。
+func (a *App) SetAutoCheckUpdate(enabled bool) (*ActionResult, error) {
+	cfg, _ := config.Load()
+	v := enabled
+	cfg.AutoCheckUpdate = &v
+	if err := config.Save(cfg); err != nil {
+		return nil, err
+	}
+	msg := "已开启启动时自动检查软件更新。"
+	if !enabled {
+		msg = "已关闭自动弹窗提醒（仍可在设置里随时手动点「立即检查更新」）。"
 	}
 	return &ActionResult{
 		Success:   true,

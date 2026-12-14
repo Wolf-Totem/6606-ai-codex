@@ -55,6 +55,8 @@ export interface AppConfig {
   default_reasoning: string;
   auto_sync_models: boolean;
   minimize_on_close?: boolean;
+  auto_check_update?: boolean;
+  skipped_update_version?: string;
   guide_dismissed: boolean;
   tour_completed: boolean;
   remote_catalog_url: string;
@@ -152,6 +154,32 @@ export interface DownloadProgress {
   message: string;
 }
 
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  skipped: boolean;
+  force: boolean;
+  released_at: string;
+  notes: string;
+  filename: string;
+  download_url: string;
+  fallback_url: string;
+  sha256: string;
+  size_mb: number;
+  source_label: string;
+  error?: string;
+}
+
+export interface UpdateProgress {
+  status: "downloading" | "verifying" | "applying" | "done" | "error";
+  percent: number;
+  downloaded_mb: number;
+  total_mb: number;
+  speed_mb: number;
+  message: string;
+}
+
 export interface DashboardState {
   site: SiteView;
   config: AppConfig;
@@ -162,6 +190,7 @@ export interface DashboardState {
   is_root: boolean;
   user_role: number;
   auto_start_enabled: boolean;
+  app_version: string;
   platform: string;
 }
 
@@ -217,6 +246,10 @@ declare global {
           SetTourCompleted(done: boolean): Promise<ActionResult>;
           SetMinimizeOnClose(enabled: boolean): Promise<ActionResult>;
           SetAutoStart(enabled: boolean): Promise<ActionResult>;
+          CheckAppUpdate(ignoreSkipped: boolean): Promise<UpdateCheckResult>;
+          DownloadAndInstallAppUpdate(): Promise<ActionResult>;
+          SkipAppUpdateVersion(version: string): Promise<ActionResult>;
+          SetAutoCheckUpdate(enabled: boolean): Promise<ActionResult>;
           QuitApp(): Promise<void>;
           OpenExternalURL(rawURL: string): Promise<void>;
           SaveMediaPreferences(media: MediaSettings): Promise<ActionResult>;
@@ -277,6 +310,10 @@ export const api = {
   setTourCompleted: (done: boolean) => backend().SetTourCompleted(done),
   setMinimizeOnClose: (enabled: boolean) => backend().SetMinimizeOnClose(enabled),
   setAutoStart: (enabled: boolean) => backend().SetAutoStart(enabled),
+  checkAppUpdate: (ignoreSkipped: boolean) => backend().CheckAppUpdate(ignoreSkipped),
+  downloadAndInstallAppUpdate: () => backend().DownloadAndInstallAppUpdate(),
+  skipAppUpdateVersion: (version: string) => backend().SkipAppUpdateVersion(version),
+  setAutoCheckUpdate: (enabled: boolean) => backend().SetAutoCheckUpdate(enabled),
   quitApp: () => backend().QuitApp(),
   openExternalURL: (url: string) => backend().OpenExternalURL(url),
   saveMediaPreferences: (media: MediaSettings) => backend().SaveMediaPreferences(media),
@@ -304,6 +341,12 @@ export const api = {
   onDownloadProgress: (cb: (p: DownloadProgress) => void) => {
     if (window.runtime?.EventsOn) {
       return window.runtime.EventsOn("codex:download-progress", cb);
+    }
+    return () => {};
+  },
+  onAppUpdateProgress: (cb: (p: UpdateProgress) => void) => {
+    if (window.runtime?.EventsOn) {
+      return window.runtime.EventsOn("app:update-progress", cb);
     }
     return () => {};
   },

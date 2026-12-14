@@ -345,6 +345,8 @@ type AppConfig struct {
 	MinimizeOnClose      *bool         `json:"minimize_on_close,omitempty"`      // 默认 true：点右上角 × 自动收起到右下角系统托盘
 	AutoStartInitialized bool          `json:"auto_start_initialized,omitempty"` // 首次启动时自动默认开启开机自启
 	AutoStartEnabled     *bool         `json:"auto_start_enabled,omitempty"`
+	AutoCheckUpdate      *bool         `json:"auto_check_update,omitempty"`      // 默认 true：启动时自动检查软件新版本并弹窗提醒
+	SkippedUpdateVersion string        `json:"skipped_update_version,omitempty"` // 用户选择“跳过此版本”时记住版本号
 	GuideDismissed       bool          `json:"guide_dismissed"`
 	TourCompleted       bool             `json:"tour_completed"`
 	RemoteCatalogURL    string           `json:"remote_catalog_url"`

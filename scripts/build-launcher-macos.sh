@@ -18,8 +18,10 @@ CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" -o 
 echo "[3/4] 编译全中文前端界面 ..."
 (cd "$ROOT/frontend" && pnpm install && pnpm run build)
 
-echo "[4/4] 打包 macOS 版 Codex 启动器 (CodexLauncher.app) ..."
-wails build -platform "darwin/$ARCH" -s -trimpath -o CodexLauncher -ldflags="-s -w -X main.buildEdition=agent"
+APP_VER="${APP_VERSION:-$(python3 -c "import json; print(json.load(open('wails.json'))['info']['productVersion'])")}"
+APP_VER="${APP_VER#v}"
+echo "[4/4] 打包 macOS 版 Codex 启动器 (CodexLauncher.app v${APP_VER}) ..."
+wails build -platform "darwin/$ARCH" -s -trimpath -o CodexLauncher -ldflags="-s -w -X main.buildEdition=agent -X main.appVersion=${APP_VER}"
 
 DIST_DIR="$ROOT/build/codex-launcher-macos-${ARCH}"
 rm -rf "$DIST_DIR"

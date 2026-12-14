@@ -18,8 +18,10 @@ CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" -o 
 echo "[3/4] 编译全中文前端界面 ..."
 (cd "$ROOT/frontend" && pnpm install && pnpm run build)
 
-echo "[4/4] 打包 macOS 桌面应用 6606Codex.app ..."
-wails build -clean -platform "darwin/$ARCH" -s -trimpath -ldflags="-s -w"
+APP_VER="${APP_VERSION:-$(python3 -c "import json; print(json.load(open('wails.json'))['info']['productVersion'])")}"
+APP_VER="${APP_VER#v}"
+echo "[4/4] 打包 macOS 桌面应用 6606Codex.app (v${APP_VER}) ..."
+wails build -clean -platform "darwin/$ARCH" -s -trimpath -ldflags="-s -w -X main.appVersion=${APP_VER}"
 
 APP_PATH="$ROOT/build/bin/6606Codex.app"
 DMG_PATH="$ROOT/build/6606Codex-macos-${ARCH}.dmg"
