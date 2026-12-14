@@ -382,4 +382,10 @@ export const api = {
     }
     return () => {};
   },
+  onSiteProfileUpdated: (cb: (d: DashboardState) => void) => {
+    if (window.runtime?.EventsOn) {
+      return window.runtime.EventsOn("site:profile-updated", cb);
+    }
+    return () => {};
+  },
 };

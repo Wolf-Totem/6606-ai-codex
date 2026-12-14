@@ -44,30 +44,28 @@ type App struct {
 
 func NewApp(edition config.Edition, version string, autoStarted bool) *App {
 	if strings.TrimSpace(version) == "" {
-		version = "1.0.4"
+		version = "1.0.9"
 	}
-	if edition == config.EditionAgent {
-		config.SetActiveProfile(config.RuntimeProfile{
-			Edition:      config.EditionAgent,
-			BrandName:    "Codex 启动器",
-			ShortBadge:   "CX",
-			PolicyMarker: "# CodexLauncher-Managed-Policy",
-		})
-	} else {
-		config.SetActiveProfile(config.MainProfile())
-	}
-	return &App{
+	app := &App{
 		edition:     edition,
 		appVersion:  strings.TrimPrefix(strings.TrimSpace(version), "v"),
 		client:      api6606.NewClient(),
 		autoStarted: autoStarted,
 	}
+	if edition == config.EditionAgent {
+		// 窗口创建前先同步毫秒级读取本地 site.json，确保前端第一帧渲染绝不闪现/卡在“首次站点配置”页
+		app.loadLocalAgentProfileSync()
+	} else {
+		config.SetActiveProfile(config.MainProfile())
+	}
+	return app
 }
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	if a.edition == config.EditionAgent {
-		a.loadAndSyncAgentProfile(ctx)
+		// 后台联网同步站点名称、Logo、文档和专属线路，完成后主动推送刷新前端界面，不阻塞窗口启动
+		go a.loadAndSyncAgentProfile(ctx)
 	}
 
 	// 开机自启默认开启：首次运行自动写入开机启动项；若用户后续在设置里手动关闭，则尊重用户选择不再重开
@@ -169,7 +167,8 @@ func (a *App) QuitApp() {
 	}
 }
 
-func (a *App) loadAndSyncAgentProfile(ctx context.Context) {
+// loadLocalAgentProfileSync 纯本地同步读取 site.json 并立刻写入 ActiveProfile（耗时 < 1ms，不发起网络请求）。
+func (a *App) loadLocalAgentProfileSync() *config.RuntimeProfile {
 	fileCfg, cfgPath, err := config.LoadAgentConfigFile()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -185,20 +184,42 @@ func (a *App) loadAndSyncAgentProfile(ctx context.Context) {
 			ShortBadge:      "CX",
 			PolicyMarker:    "# CodexLauncher-Managed-Policy",
 		})
-		return
+		return nil
 	}
 
 	prof, err := config.BuildAgentProfile(fileCfg.Domain, cfgPath, fileCfg.OfflineDownloadURL)
 	if err != nil {
 		a.agentInitError = err.Error()
 		config.SetActiveProfile(prof)
-		return
+		return nil
 	}
 
-	a.applyAgentDiscovery(ctx, prof)
+	a.agentInitError = ""
+	config.SetActiveProfile(prof)
+	if a.client == nil || !strings.EqualFold(a.client.SiteURL, prof.SiteURL) {
+		a.client = api6606.NewClientForSite(prof.SiteURL)
+	}
+	return &prof
+}
+
+func (a *App) loadAndSyncAgentProfile(ctx context.Context) {
+	prof := a.loadLocalAgentProfileSync()
+	if prof == nil {
+		if a.ctx != nil {
+			wailsRuntime.EventsEmit(a.ctx, "site:profile-updated", a.GetDashboard())
+		}
+		return
+	}
+	a.applyAgentDiscovery(ctx, *prof)
 }
 
 func (a *App) applyAgentDiscovery(ctx context.Context, prof config.RuntimeProfile) {
+	// 发起网络拉取前先保证本地配置已处于激活态
+	config.SetActiveProfile(prof)
+	if a.client == nil || !strings.EqualFold(a.client.SiteURL, prof.SiteURL) {
+		a.client = api6606.NewClientForSite(prof.SiteURL)
+	}
+
 	statusInfo, err := api6606.FetchSiteStatus(ctx, prof.SiteURL)
 	if err == nil && statusInfo != nil {
 		if statusInfo.SystemName != "" {
@@ -219,14 +240,20 @@ func (a *App) applyAgentDiscovery(ctx context.Context, prof config.RuntimeProfil
 	}
 
 	config.SetActiveProfile(prof)
-	a.client = api6606.NewClientForSite(prof.SiteURL)
+	if a.client == nil || !strings.EqualFold(a.client.SiteURL, prof.SiteURL) {
+		a.client = api6606.NewClientForSite(prof.SiteURL)
+	}
 
 	cfg, _ := config.Load()
 	cfg.Normalize()
 	_ = config.Save(cfg)
 
-	if a.ctx != nil && prof.BrandName != "" {
-		wailsRuntime.WindowSetTitle(a.ctx, prof.BrandName+" · Codex 启动器")
+	if a.ctx != nil {
+		if prof.BrandName != "" {
+			wailsRuntime.WindowSetTitle(a.ctx, prof.BrandName+" · Codex 启动器")
+		}
+		// 主动通知前端立即刷新品牌名、Logo、文档链接与专属线路
+		wailsRuntime.EventsEmit(a.ctx, "site:profile-updated", a.GetDashboard())
 	}
 }
 

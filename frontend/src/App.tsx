@@ -255,9 +255,13 @@ export default function App() {
     const offUpd = api.onAppUpdateProgress((p) => {
       setUpdateProgress(p);
     });
+    const offProfile = api.onSiteProfileUpdated((d) => {
+      if (d) applyDashboard(d);
+    });
     return () => {
       if (typeof offDl === "function") offDl();
       if (typeof offUpd === "function") offUpd();
+      if (typeof offProfile === "function") offProfile();
     };
   }, []);
 
