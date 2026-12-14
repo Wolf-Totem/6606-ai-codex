@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -33,5 +34,13 @@ func TestDefaultDownloadURLsUseR2AndServerNeverGitHub(t *testing.T) {
 	}
 	if !strings.HasPrefix(FallbackDownloadURL(), "https://www.6606.ai/downloads/codex/") {
 		t.Fatalf("expected fallback download URL to use 6606 server, got %s", FallbackDownloadURL())
+	}
+}
+
+func TestScanAllCodexInstallationsReadOnly(t *testing.T) {
+	items := ScanAllCodexInstallations(context.Background())
+	t.Logf("Scanned %d Codex installation(s) on this machine", len(items))
+	for _, it := range items {
+		t.Logf("  - %s v%s [%s] official=%v", it.Name, it.Version, it.Kind, it.IsOfficial)
 	}
 }

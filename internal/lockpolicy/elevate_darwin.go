@@ -33,6 +33,18 @@ func RunElevatedUnlock() error {
 	return runAppleScriptAdmin(shellCmd)
 }
 
+func RunElevatedForceCleanSystemPolicy() error {
+	if os.Geteuid() == 0 {
+		return ExecuteForceCleanSystemPolicy()
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	shellCmd := fmt.Sprintf("%s --force-clean-system", shQuote(exe))
+	return runAppleScriptAdmin(shellCmd)
+}
+
 func runAppleScriptAdmin(shellCmd string) error {
 	escaped := strings.ReplaceAll(shellCmd, `\`, `\\`)
 	escaped = strings.ReplaceAll(escaped, `"`, `\"`)

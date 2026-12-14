@@ -36,6 +36,13 @@ func main() {
 		}
 		os.Exit(0)
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "--force-clean-system" {
+		if err := lockpolicy.ExecuteForceCleanSystemPolicy(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 
 	autoStarted := false
 	for _, arg := range os.Args[1:] {

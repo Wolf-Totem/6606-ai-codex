@@ -46,6 +46,13 @@ func RunElevatedUnlock() error {
 	return runSelfElevated("--unlock-system")
 }
 
+func RunElevatedForceCleanSystemPolicy() error {
+	if isElevated() {
+		return ExecuteForceCleanSystemPolicy()
+	}
+	return runSelfElevated("--force-clean-system")
+}
+
 type shellExecuteInfo struct {
 	cbSize         uint32
 	fMask          uint32

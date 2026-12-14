@@ -24,6 +24,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Unlock,
   X,
   Zap,
@@ -34,7 +35,9 @@ import {
   DashboardState,
   DownloadProgress,
   GroupItem,
+  InstalledCodexItem,
   MediaSettings,
+  UninstallReport,
 } from "./api";
 import TourOverlay, { TourStep } from "./TourOverlay";
 
@@ -67,6 +70,13 @@ export default function App() {
   const [versionModalOpen, setVersionModalOpen] = useState(false);
   const [manifest, setManifest] = useState<CodexManifest | null>(null);
   const [loadingManifest, setLoadingManifest] = useState(false);
+
+  // 彻底卸载全部版本 Codex 弹窗
+  const [uninstallModalOpen, setUninstallModalOpen] = useState(false);
+  const [scannedCodex, setScannedCodex] = useState<InstalledCodexItem[]>([]);
+  const [scanningCodex, setScanningCodex] = useState(false);
+  const [uninstallDeepClean, setUninstallDeepClean] = useState(false);
+  const [uninstallReport, setUninstallReport] = useState<UninstallReport | null>(null);
 
   // Codex 启动器首次未配置 site.json 时的域名输入
   const [siteDomainInput, setSiteDomainInput] = useState("");
@@ -235,6 +245,36 @@ export default function App() {
       setLoadingManifest(false);
     }
   };
+
+  const openUninstallModal = async () => {
+    setUninstallModalOpen(true);
+    setUninstallReport(null);
+    setScanningCodex(true);
+    try {
+      const list = await api.scanInstalledCodex();
+      setScannedCodex(list || []);
+    } catch (e: any) {
+      notify("err", String(e?.message || e));
+    } finally {
+      setScanningCodex(false);
+    }
+  };
+
+  const handleUninstallCodex = () =>
+    run("正在彻底卸载电脑上的全部 Codex 版本与残留缓存...", async () => {
+      const res = await api.uninstallCodex(uninstallDeepClean);
+      setUninstallReport(res.report);
+      setScannedCodex(res.report?.remaining || []);
+      applyDashboard(res.dashboard);
+      notify(res.success ? "ok" : "warn", res.message);
+    });
+
+  const handleInstallMediaSkill = () =>
+    run("正在将生图/生视频技能包安装到 Codex 技能目录...", async () => {
+      const res = await api.installMediaSkillNow();
+      applyDashboard(res.dashboard);
+      notify("ok", res.message, true);
+    });
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -944,15 +984,22 @@ export default function App() {
               {/* 卡片 1：不管是否已装，始终保留「安装包与版本」入口！ */}
               <div className="card" style={{ marginBottom: 0 }} data-tour="tour-codex">
                 <div className="card-title">1. 官方原版 Codex</div>
-                <div style={{ marginBottom: 8 }}>
+                <div style={{ marginBottom: 8, display: "flex", flexWrap: "wrap", gap: 6 }}>
                   <span className={`badge ${codex.installed ? "ok" : "warn"}`}>
                     {codex.installed ? `已安装 v${codex.version || "官方版"}` : "尚未安装"}
                   </span>
-                  {codex.running && <span className="badge warn" style={{ marginLeft: 6 }}>运行中</span>}
+                  {codex.running && <span className="badge warn">运行中</span>}
+                  {(codex.other_versions_count || 0) > 0 && (
+                    <span className="badge warn">
+                      检测到 {codex.other_versions_count} 个其他版本/运行库
+                    </span>
+                  )}
                 </div>
                 <div style={{ fontSize: 12, color: "#64748b", marginBottom: 10 }}>
-                  {codex.installed
-                    ? "已就绪！后续自动跟随官方更新，也可随时点下方按版本下载离线包或覆盖升级。"
+                  {(codex.other_versions_count || 0) > 0
+                    ? "检测到电脑还装有其他版本的 Codex 或历史运行库，如遇冲突或要干净重装，可点「卸载 Codex」一键彻底清理。"
+                    : codex.installed
+                    ? "已就绪！后续自动跟随官方更新，也可随时点下方按版本下载离线包或卸载重装。"
                     : codex.offline_package_path
                     ? "当前目录已附带离线包，点下面按钮直接打开安装窗口。"
                     : "点击下方按钮查看并下载官方安装包到当前目录，下完自动打开安装界面。"}
@@ -965,6 +1012,16 @@ export default function App() {
                   >
                     <Package size={14} /> 安装包与版本
                   </button>
+                  {(codex.installed || (codex.all_installations && codex.all_installations.length > 0)) && (
+                    <button
+                      className="btn btn-sm"
+                      style={{ color: "#b91c1c", borderColor: "#fecaca" }}
+                      disabled={!!busy}
+                      onClick={openUninstallModal}
+                    >
+                      <Trash2 size={13} /> 卸载 Codex
+                    </button>
+                  )}
                   {codex.running && (
                     <button
                       className="btn btn-sm btn-danger"
@@ -1320,6 +1377,60 @@ export default function App() {
         {/* ==================== 生图与生视频设置 ==================== */}
         {tab === "media" && (
           <>
+            <div className="card">
+              <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                <div className="card-title" style={{ margin: 0 }}>
+                  <Sparkles size={17} color="#2563eb" /> Codex 生图/生视频技能包与插件安装状态
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <span className={`badge ${lock.skill_installed ? "ok" : "warn"}`}>
+                    技能包：{lock.skill_installed ? "已装入 Codex" : "尚未安装"}
+                  </span>
+                  <span className={`badge ${lock.mcp_registered && lock.mcp_binary_ready ? "ok" : "warn"}`}>
+                    MCP 插件：{lock.mcp_registered && lock.mcp_binary_ready ? "已注册就绪" : "待注册"}
+                  </span>
+                </div>
+              </div>
+              <p className="card-sub">
+                工作原理（两步自动联动）：① 把技能说明（<span className="mono">SKILL.md</span> + <span className="mono">agents/openai.yaml</span>）装进 Codex 技能目录，让 Codex 一听到“画图/改图/做视频”就自动识别触发并压过官方自带画图脚本；② 在 <span className="mono">~/.codex/config.toml</span> 注册内置 <span className="mono">cwj-media-mcp</span> 插件，拿着你的生图/视频分组密钥直接出图出片。
+              </p>
+              {lock.skill_paths && lock.skill_paths.length > 0 && (
+                <div
+                  style={{
+                    background: "#f8fafc",
+                    border: "1px solid #e2e8f0",
+                    borderRadius: 10,
+                    padding: "8px 12px",
+                    marginBottom: 12,
+                    fontSize: 12,
+                    color: "#475569",
+                  }}
+                >
+                  <div style={{ fontWeight: 600, marginBottom: 4, color: "#0f172a" }}>当前已安装的 Codex 技能包位置：</div>
+                  {lock.skill_paths.map((p) => (
+                    <div key={p} className="mono" style={{ display: "block", marginBottom: 2 }}>
+                      {p}
+                    </div>
+                  ))}
+                  {lock.mcp_binary_path && (
+                    <div style={{ marginTop: 4 }}>
+                      MCP 执行程序：<span className="mono">{lock.mcp_binary_path}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="row">
+                <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={handleInstallMediaSkill}>
+                  <Download size={14} /> 立即安装 / 刷新到 Codex 技能包（免管理员）
+                </button>
+                {codex.installed && (
+                  <button className="btn btn-sm" disabled={!!busy} onClick={handleRestartCodex}>
+                    <RotateCw size={13} /> 重启 Codex 使技能生效
+                  </button>
+                )}
+              </div>
+            </div>
+
             <div className="card" data-tour="tour-media">
               <div className="card-title">
                 <ImageIcon size={17} color="#059669" /> 生图交互方式与默认参数
@@ -1657,6 +1768,14 @@ export default function App() {
                 <button className="btn" disabled={!!busy} onClick={openVersionCenter}>
                   <Package size={15} /> 打开 Codex 官方安装包与版本中心
                 </button>
+                <button
+                  className="btn"
+                  style={{ color: "#b91c1c", borderColor: "#fecaca" }}
+                  disabled={!!busy}
+                  onClick={openUninstallModal}
+                >
+                  <Trash2 size={14} /> 彻底卸载全部版本 Codex
+                </button>
               </div>
             </div>
 
@@ -1826,6 +1945,17 @@ export default function App() {
               <button className="btn btn-sm" disabled={loadingManifest} onClick={openVersionCenter}>
                 <RefreshCw size={13} /> 刷新版本列表
               </button>
+              <button
+                className="btn btn-sm"
+                style={{ color: "#b91c1c", borderColor: "#fecaca" }}
+                disabled={!!busy}
+                onClick={() => {
+                  setVersionModalOpen(false);
+                  openUninstallModal();
+                }}
+              >
+                <Trash2 size={13} /> 卸载旧版/其他版本 Codex
+              </button>
             </div>
 
             <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 8 }}>
@@ -1872,6 +2002,143 @@ export default function App() {
                 </div>
               ))
             )}
+          </div>
+        </div>
+      )}
+      {/* ==================== 彻底卸载全部版本 Codex 弹窗 ==================== */}
+      {uninstallModalOpen && (
+        <div className="modal-mask" onClick={() => !busy && setUninstallModalOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+              <div className="card-title" style={{ margin: 0, fontSize: 17, color: "#991b1b" }}>
+                <Trash2 size={19} color="#dc2626" /> 彻底卸载 Codex（支持清理其他/第三方版本）
+              </div>
+              <button className="btn btn-sm" disabled={!!busy} onClick={() => setUninstallModalOpen(false)}>
+                <X size={14} /> 关闭
+              </button>
+            </div>
+
+            <p className="card-sub" style={{ marginBottom: 12 }}>
+              如果电脑装过其他渠道的魔改版、自签名版或残留了多个 Codex 运行库导致安装冲突，点下方按钮可以一键全部卸载干净，然后再干净安装官方原版。
+            </p>
+
+            <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 8 }}>
+              本机扫描到的全部 Codex 安装项（共 {scannedCodex.length} 项）：
+            </div>
+
+            {scanningCodex ? (
+              <div style={{ padding: 16, textAlign: "center", color: "#64748b" }}>正在全面扫描电脑上的全部 Codex 版本...</div>
+            ) : scannedCodex.length === 0 ? (
+              <div
+                style={{
+                  background: "#f0fdf4",
+                  border: "1px solid #bbf7d0",
+                  borderRadius: 10,
+                  padding: "10px 12px",
+                  marginBottom: 14,
+                  fontSize: 13,
+                  color: "#166534",
+                }}
+              >
+                ✅ 当前电脑已干干净净，没有检测到任何已安装的 Codex 或冲突运行库。
+              </div>
+            ) : (
+              <div style={{ marginBottom: 14 }}>
+                {scannedCodex.map((it, idx) => (
+                  <div className="ver-row" key={`${it.identifier}-${idx}`} style={{ padding: "8px 12px" }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="row" style={{ gap: 6, marginBottom: 2 }}>
+                        <strong style={{ fontSize: 13 }}>{it.name}</strong>
+                        {it.version && <span className="badge muted">v{it.version}</span>}
+                        <span className={`badge ${it.is_official ? "ok" : "warn"}`}>{it.kind}</span>
+                      </div>
+                      {it.location && (
+                        <div style={{ fontSize: 11.5, color: "#64748b", wordBreak: "break-all" }}>
+                          路径：<span className="mono">{it.location}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 8 }}>选择卸载范围：</div>
+            <div className="radio-group" style={{ marginBottom: 14 }}>
+              <div
+                className={`radio-card ${!uninstallDeepClean ? "selected" : ""}`}
+                onClick={() => setUninstallDeepClean(false)}
+              >
+                <div className="radio-card-title">标准彻底卸载（推荐）</div>
+                <div className="radio-card-desc">
+                  卸载上面全部版本 Codex 程序、第三方运行库、全局 CLI 与应用缓存；<strong>保留你的 {brand} 加密密钥与历史对话记录</strong>，重装官方版秒恢复。
+                </div>
+              </div>
+              <div
+                className={`radio-card ${uninstallDeepClean ? "selected" : ""}`}
+                onClick={() => setUninstallDeepClean(true)}
+              >
+                <div className="radio-card-title">深度清空重置（含旧配置与第三方锁）</div>
+                <div className="radio-card-desc">
+                  卸干净全部版本的同时，备份并清空 <span className="mono">~/.codex</span> 旧配置缓存及第三方留下的系统锁（仍保留你在本软件保存的密钥）。
+                </div>
+              </div>
+            </div>
+
+            {uninstallReport && (
+              <div
+                style={{
+                  background: uninstallReport.remaining.length === 0 ? "#f0fdf4" : "#fffbeb",
+                  border: `1px solid ${uninstallReport.remaining.length === 0 ? "#bbf7d0" : "#fde68a"}`,
+                  borderRadius: 10,
+                  padding: "10px 12px",
+                  marginBottom: 14,
+                  fontSize: 12.5,
+                }}
+              >
+                <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                  {uninstallReport.remaining.length === 0
+                    ? "✅ 卸载完成！已全部清理干净："
+                    : `⚠ 已清理部分项目，仍有 ${uninstallReport.remaining.length} 项残留：`}
+                </div>
+                {uninstallReport.removed_items.map((line, i) => (
+                  <div key={`r-${i}`} style={{ color: "#166534" }}>
+                    • {line}
+                  </div>
+                ))}
+                {uninstallReport.warnings.map((w, i) => (
+                  <div key={`w-${i}`} style={{ color: "#b45309", marginTop: 2 }}>
+                    ! {w}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="row" style={{ justifyContent: "space-between" }}>
+              <button className="btn btn-sm" disabled={!!busy || scanningCodex} onClick={openUninstallModal}>
+                <RefreshCw size={13} /> 重新扫描
+              </button>
+              <div className="row" style={{ gap: 8 }}>
+                {uninstallReport && uninstallReport.remaining.length === 0 && (
+                  <button
+                    className="btn btn-sm btn-primary"
+                    onClick={() => {
+                      setUninstallModalOpen(false);
+                      openVersionCenter();
+                    }}
+                  >
+                    <Package size={13} /> 立即安装官方原版 Codex
+                  </button>
+                )}
+                <button
+                  className="btn btn-danger"
+                  disabled={!!busy || (scannedCodex.length === 0 && !uninstallDeepClean)}
+                  onClick={handleUninstallCodex}
+                >
+                  <Trash2 size={14} /> 确认彻底卸载全部 Codex
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

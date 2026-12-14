@@ -63,6 +63,14 @@ $obj | ConvertTo-Json -Compress`
 			st.CodexCLIPath = p
 		}
 	}
+
+	all := ScanAllCodexInstallations(ctx)
+	st.AllInstallations = all
+	for _, it := range all {
+		if !it.IsOfficial {
+			st.OtherVersionsCount++
+		}
+	}
 	return st
 }
 
@@ -217,4 +225,254 @@ func LaunchInstallerFile(ctx context.Context, pkgPath string) error {
 	}
 	cmd := exec.CommandContext(ctx, "explorer.exe", pkgPath)
 	return cmd.Start()
+}
+
+// ScanAllCodexInstallations 全面扫描 Windows 上全部已安装的 Codex（官方商店版、其他发布者/魔改版、CodexPrimaryRuntime 运行库、传统桌面安装版、npm/pnpm CLI 版）。
+func ScanAllCodexInstallations(ctx context.Context) []InstalledCodexItem {
+	script := `
+$items = New-Object System.Collections.ArrayList
+
+# 1. 所有 MSIX / AppX 包（含官方版与第三方自签名版、OpenAI.CodexPrimaryRuntime 运行库）
+Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object {
+  $_.Name -like '*Codex*' -or $_.PackageFamilyName -like '*Codex*'
+} | ForEach-Object {
+  $isOff = ($_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0')
+  $kind = if ($isOff) { '微软商店官方版' } elseif ($_.Name -like '*PrimaryRuntime*') { '其他版本运行库 (Runtime)' } else { '其他/第三方 MSIX 版' }
+  $null = $items.Add([ordered]@{
+    name        = [string]$_.Name
+    version     = [string]$_.Version
+    kind        = $kind
+    identifier  = [string]$_.PackageFullName
+    location    = [string]$_.InstallLocation
+    is_official = $isOff
+  })
+}
+
+# 2. 传统安装版（控制面板卸载注册表，排除本软件和音视频解码器 Codec）
+$regPaths = @(
+  'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+  'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+  'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+Get-ItemProperty $regPaths -ErrorAction SilentlyContinue | Where-Object {
+  $dn = [string]$_.DisplayName
+  $dn -match '(?i)\bCodex\b' -and $dn -notmatch '6606|管家|启动器|CodexLauncher|CodexAgent'
+} | ForEach-Object {
+  $uStr = if ($_.QuietUninstallString) { [string]$_.QuietUninstallString } else { [string]$_.UninstallString }
+  $null = $items.Add([ordered]@{
+    name        = [string]$_.DisplayName
+    version     = [string]$_.DisplayVersion
+    kind        = '传统桌面安装版'
+    identifier  = $uStr
+    location    = [string]$_.InstallLocation
+    is_official = $false
+  })
+}
+
+# 3. 常见独立目录便携版/旧版残留
+foreach ($dir in @(
+  (Join-Path $env:LOCALAPPDATA 'Programs\Codex'),
+  (Join-Path $env:LOCALAPPDATA 'Codex'),
+  (Join-Path $env:ProgramFiles 'Codex')
+)) {
+  if (Test-Path $dir) {
+    $null = $items.Add([ordered]@{
+      name        = "本地安装目录 ($(Split-Path -Leaf $dir))"
+      version     = ''
+      kind        = '独立目录版/残留目录'
+      identifier  = $dir
+      location    = $dir
+      is_official = $false
+    })
+  }
+}
+
+# 4. 全局命令行 CLI 版（npm / pnpm / 独立 codex.exe，排除 WindowsApps 官方包内 CLI）
+Get-Command codex -All -ErrorAction SilentlyContinue | Where-Object {
+  $_.Source -and $_.Source -notmatch 'WindowsApps\\OpenAI\.Codex'
+} | ForEach-Object {
+  $null = $items.Add([ordered]@{
+    name        = 'codex CLI'
+    version     = ''
+    kind        = '命令行 CLI 版'
+    identifier  = [string]$_.Source
+    location    = [string]$_.Source
+    is_official = $false
+  })
+}
+
+if ($items.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($items) -Compress }
+`
+	out, err := hiddenPowerShell(ctx, script).Output()
+	if err != nil {
+		return nil
+	}
+	txt := strings.TrimSpace(string(out))
+	if txt == "" || txt == "null" {
+		return nil
+	}
+	var list []InstalledCodexItem
+	if err := json.Unmarshal([]byte(txt), &list); err != nil {
+		var single InstalledCodexItem
+		if json.Unmarshal([]byte(txt), &single) == nil && single.Name != "" {
+			return []InstalledCodexItem{single}
+		}
+		return nil
+	}
+	return list
+}
+
+// UninstallAllCodex 彻底卸载 Windows 上全部版本的 Codex（官方版、第三方魔改版、历史运行库、传统安装版、CLI 及缓存目录）。
+func UninstallAllCodex(ctx context.Context, deepClean bool) (*UninstallReport, error) {
+	report := &UninstallReport{
+		RemovedItems: make([]string, 0, 8),
+		Warnings:     make([]string, 0, 4),
+	}
+
+	// 1. 先彻底结束全部 Codex 相关进程（严格排除本软件 6606Codex / CodexLauncher）
+	_ = StopRunningCodex(ctx)
+
+	psScript := `
+$removed = New-Object System.Collections.ArrayList
+$warnings = New-Object System.Collections.ArrayList
+
+# 兜底清理任何仍活着的非本软件 Codex 进程
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+  ($_.Name -imatch '^codex(\.exe|-.*\.exe)?$' -or $_.ExecutablePath -match 'OpenAI\.Codex|Programs\\Codex') -and
+  $_.Name -inotmatch '6606Codex|CodexLauncher|CodexAgent|cwj-'
+} | ForEach-Object {
+  try {
+    Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList '/F','/T','/PID',"$($_.ProcessId)" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+  } catch {}
+}
+Start-Sleep -Milliseconds 500
+
+# 2. 卸载全部 AppX / MSIX Codex 包（包括官方版、其他发布者版、所有 CodexPrimaryRuntime 运行库）
+$pkgs = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object {
+  $_.Name -like '*Codex*' -or $_.PackageFamilyName -like '*Codex*'
+})
+foreach ($p in $pkgs) {
+  try {
+    Remove-AppxPackage -Package $p.PackageFullName -ErrorAction Stop
+    $null = $removed.Add("已卸载应用包: $($p.Name) v$($p.Version)")
+  } catch {
+    $null = $warnings.Add("卸载应用包 $($p.Name) 遇到提示: $($_.Exception.Message)")
+  }
+}
+
+# 3. 卸载传统桌面安装版（注册表卸载项）
+$regPaths = @(
+  'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+  'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+  'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+Get-ItemProperty $regPaths -ErrorAction SilentlyContinue | Where-Object {
+  $dn = [string]$_.DisplayName
+  $dn -match '(?i)\bCodex\b' -and $dn -notmatch '6606|管家|启动器|CodexLauncher|CodexAgent'
+} | ForEach-Object {
+  $dn = [string]$_.DisplayName
+  $cmdStr = if ($_.QuietUninstallString) { [string]$_.QuietUninstallString } else { [string]$_.UninstallString }
+  if ($cmdStr) {
+    try {
+      if ($cmdStr -match '(?i)msiexec') {
+        $guid = [regex]::Match($cmdStr, '\{[0-9A-Fa-f-]+\}').Value
+        if ($guid) {
+          Start-Process -FilePath 'msiexec.exe' -ArgumentList '/x', $guid, '/qn', '/norestart' -WindowStyle Hidden -Wait -ErrorAction Stop
+          $null = $removed.Add("已卸载传统安装版: $dn")
+        }
+      } else {
+        $exe = ''
+        $args = ''
+        if ($cmdStr.StartsWith('"')) {
+          $idx = $cmdStr.IndexOf('"', 1)
+          if ($idx -gt 1) {
+            $exe = $cmdStr.Substring(1, $idx - 1)
+            $args = $cmdStr.Substring($idx + 1).Trim()
+          }
+        } else {
+          $parts = $cmdStr.Split(' ', 2)
+          $exe = $parts[0]
+          if ($parts.Length -gt 1) { $args = $parts[1] }
+        }
+        if ($exe -and (Test-Path $exe)) {
+          if ($args -notmatch '(?i)/S|--silent|/quiet|/qn') {
+            $args = ($args + ' /S').Trim()
+          }
+          Start-Process -FilePath $exe -ArgumentList $args -WindowStyle Hidden -Wait -ErrorAction Stop
+          $null = $removed.Add("已卸载传统安装版: $dn")
+        }
+      }
+    } catch {
+      $null = $warnings.Add("卸载 $dn 时需要人工确认或失败: $($_.Exception.Message)")
+    }
+  }
+}
+
+# 4. 卸载全局 npm / pnpm 安装的 @openai/codex CLI（如有）
+$cliFound = @(Get-Command codex -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -and $_.Source -notmatch 'WindowsApps\\OpenAI\.Codex' })
+if ($cliFound.Count -gt 0) {
+  if (Get-Command npm -ErrorAction SilentlyContinue) {
+    try {
+      $null = & npm uninstall -g @openai/codex 2>&1
+      $null = $removed.Add('已尝试清理全局 npm @openai/codex')
+    } catch {}
+  }
+  if (Get-Command pnpm -ErrorAction SilentlyContinue) {
+    try {
+      $null = & pnpm remove -g @openai/codex 2>&1
+      $null = $removed.Add('已尝试清理全局 pnpm @openai/codex')
+    } catch {}
+  }
+}
+
+# 5. 清理微软商店包数据目录、桌面端缓存和常见独立安装目录残留
+Get-ChildItem "$env:LOCALAPPDATA\Packages" -Filter '*Codex*' -ErrorAction SilentlyContinue | ForEach-Object {
+  try {
+    Remove-Item -Recurse -Force $_.FullName -ErrorAction Stop
+    $null = $removed.Add("已清理包缓存目录: $($_.Name)")
+  } catch {
+    $null = $warnings.Add("未能完全清理目录 $($_.Name): $($_.Exception.Message)")
+  }
+}
+
+foreach ($dir in @(
+  (Join-Path $env:LOCALAPPDATA 'Programs\Codex'),
+  (Join-Path $env:LOCALAPPDATA 'Codex'),
+  (Join-Path $env:APPDATA 'Codex'),
+  (Join-Path $env:LOCALAPPDATA 'codex-updater')
+)) {
+  if (Test-Path $dir) {
+    try {
+      Remove-Item -Recurse -Force $dir -ErrorAction Stop
+      $null = $removed.Add("已清理残留目录: $dir")
+    } catch {
+      $null = $warnings.Add("未能清理目录 $dir: $($_.Exception.Message)")
+    }
+  }
+}
+
+[ordered]@{ removed = @($removed); warnings = @($warnings) } | ConvertTo-Json -Compress
+`
+	out, err := hiddenPowerShell(ctx, psScript).Output()
+	if err != nil {
+		report.Warnings = append(report.Warnings, "卸载脚本执行遇到异常: "+err.Error())
+	} else {
+		var parsed struct {
+			Removed  []string `json:"removed"`
+			Warnings []string `json:"warnings"`
+		}
+		if json.Unmarshal(out, &parsed) == nil {
+			report.RemovedItems = append(report.RemovedItems, parsed.Removed...)
+			report.Warnings = append(report.Warnings, parsed.Warnings...)
+		}
+	}
+
+	if deepClean {
+		rem, warn := CleanUserCodexData(true)
+		report.RemovedItems = append(report.RemovedItems, rem...)
+		report.Warnings = append(report.Warnings, warn...)
+	}
+
+	report.Remaining = ScanAllCodexInstallations(ctx)
+	return report, nil
 }

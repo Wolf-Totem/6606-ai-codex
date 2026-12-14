@@ -10,6 +10,10 @@ func RunElevatedUnlock() error {
 	return ExecuteSystemUnlock()
 }
 
+func RunElevatedForceCleanSystemPolicy() error {
+	return ExecuteForceCleanSystemPolicy()
+}
+
 func grantCatalogWritePermission(catalogPath, ownerUser string) error {
 	return nil
 }

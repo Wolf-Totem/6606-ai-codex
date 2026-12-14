@@ -30,3 +30,10 @@ func LaunchInstallerFile(ctx context.Context, _ string) error { return nil }
 func InstallOrUpdateViaWinget(_ context.Context) (string, error) {
 	return "", errors.New("当前系统不支持 winget")
 }
+
+func ScanAllCodexInstallations(_ context.Context) []InstalledCodexItem { return nil }
+
+func UninstallAllCodex(_ context.Context, deepClean bool) (*UninstallReport, error) {
+	rem, warn := CleanUserCodexData(deepClean)
+	return &UninstallReport{RemovedItems: rem, Warnings: warn}, nil
+}

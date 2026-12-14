@@ -7,8 +7,8 @@ $Env:PATH = "$Env:USERPROFILE\go\bin;$Env:PATH"
 $BinDir = Join-Path $Root "internal\assets\bin"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
-# 若旧版预览窗口仍开着，先自动关闭以免占用 build\bin\6606Codex.exe
-Get-Process -Name "6606Codex" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# 若旧版预览窗口仍开着（含右下角托盘驻留），先自动关闭以免占用 build\bin\*
+Get-Process -Name "6606Codex","CodexLauncher","CodexAgent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 
 Write-Host "[1/4] 编译加密取 Key 组件 cwj-auth.exe ..." -ForegroundColor Cyan

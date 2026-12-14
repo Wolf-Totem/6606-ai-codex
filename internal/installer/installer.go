@@ -17,13 +17,15 @@ import (
 )
 
 type CodexStatus struct {
-	Installed          bool   `json:"installed"`
-	Version            string `json:"version"`
-	InstallPath        string `json:"install_path"`
-	CodexCLIPath       string `json:"codex_cli_path"`
-	Running            bool   `json:"running"`
-	OfflinePackagePath string `json:"offline_package_path"`
-	Platform           string `json:"platform"`
+	Installed          bool                 `json:"installed"`
+	Version            string               `json:"version"`
+	InstallPath        string               `json:"install_path"`
+	CodexCLIPath       string               `json:"codex_cli_path"`
+	Running            bool                 `json:"running"`
+	OfflinePackagePath string               `json:"offline_package_path"`
+	Platform           string               `json:"platform"`
+	AllInstallations   []InstalledCodexItem `json:"all_installations"`
+	OtherVersionsCount int                  `json:"other_versions_count"`
 }
 
 type DownloadProgress struct {

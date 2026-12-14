@@ -69,6 +69,28 @@ export interface AppConfig {
   last_catalog_model_count: number;
 }
 
+export interface InstalledCodexItem {
+  name: string;
+  version: string;
+  kind: string;
+  identifier: string;
+  location: string;
+  is_official: boolean;
+}
+
+export interface UninstallReport {
+  removed_items: string[];
+  warnings: string[];
+  remaining: InstalledCodexItem[];
+}
+
+export interface UninstallActionResult {
+  success: boolean;
+  message: string;
+  report: UninstallReport;
+  dashboard: DashboardState;
+}
+
 export interface CodexStatus {
   installed: boolean;
   version: string;
@@ -77,6 +99,8 @@ export interface CodexStatus {
   running: boolean;
   offline_package_path: string;
   platform: string;
+  all_installations?: InstalledCodexItem[];
+  other_versions_count?: number;
 }
 
 export interface CodexVersionItem {
@@ -107,6 +131,8 @@ export interface LockStatus {
   mcp_binary_ready: boolean;
   mcp_registered: boolean;
   skill_installed: boolean;
+  skill_paths?: string[];
+  mcp_binary_path?: string;
   catalog_exists: boolean;
   catalog_writable: boolean;
   user_config_tampered: boolean;
@@ -194,6 +220,9 @@ declare global {
           QuitApp(): Promise<void>;
           OpenExternalURL(rawURL: string): Promise<void>;
           SaveMediaPreferences(media: MediaSettings): Promise<ActionResult>;
+          InstallMediaSkillNow(): Promise<ActionResult>;
+          ScanInstalledCodex(): Promise<InstalledCodexItem[]>;
+          UninstallCodex(deepClean: boolean): Promise<UninstallActionResult>;
           SaveBasicSettings(
             defaultChatModel: string,
             defaultReasoning: string,
@@ -251,6 +280,9 @@ export const api = {
   quitApp: () => backend().QuitApp(),
   openExternalURL: (url: string) => backend().OpenExternalURL(url),
   saveMediaPreferences: (media: MediaSettings) => backend().SaveMediaPreferences(media),
+  installMediaSkillNow: () => backend().InstallMediaSkillNow(),
+  scanInstalledCodex: () => backend().ScanInstalledCodex(),
+  uninstallCodex: (deepClean: boolean) => backend().UninstallCodex(deepClean),
   saveBasicSettings: (defaultChatModel: string, defaultReasoning: string, autoSync: boolean) =>
     backend().SaveBasicSettings(defaultChatModel, defaultReasoning, autoSync),
   saveRootSettings: (remoteCatalogURL: string, offlineDownloadURL: string, manifestURL: string) =>

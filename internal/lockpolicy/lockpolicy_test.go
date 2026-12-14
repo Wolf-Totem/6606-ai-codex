@@ -1,6 +1,8 @@
 package lockpolicy
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -93,5 +95,37 @@ func TestAgentEditionRequirementsIsWhiteLabel(t *testing.T) {
 	}
 	if !strings.Contains(toml, `"--state-dir"`) {
 		t.Fatalf("expected --state-dir isolation arg in agent auth helper:\n%s", toml)
+	}
+}
+
+func TestInstallMediaSkillFilesDualDirectoryAndOpenAIYAML(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("CODEX_HOME", filepath.Join(tmpHome, ".codex"))
+
+	paths, err := InstallMediaSkillFiles()
+	if err != nil {
+		t.Fatalf("InstallMediaSkillFiles failed: %v", err)
+	}
+	if len(paths) != 2 {
+		t.Fatalf("expected 2 skill directories (~/.codex/skills and ~/.agents/skills), got %d: %v", len(paths), paths)
+	}
+	for _, md := range paths {
+		b, err := os.ReadFile(md)
+		if err != nil {
+			t.Fatalf("missing SKILL.md at %s: %v", md, err)
+		}
+		if !strings.Contains(string(b), "cwj_get_media_config") {
+			t.Fatalf("SKILL.md missing MCP instructions: %s", md)
+		}
+		yamlPath := filepath.Join(filepath.Dir(md), "agents", "openai.yaml")
+		yb, err := os.ReadFile(yamlPath)
+		if err != nil {
+			t.Fatalf("missing agents/openai.yaml at %s: %v", yamlPath, err)
+		}
+		if !strings.Contains(string(yb), "allow_implicit_invocation: true") {
+			t.Fatalf("openai.yaml missing allow_implicit_invocation: %s", string(yb))
+		}
 	}
 }

@@ -20,19 +20,21 @@ import (
 const PolicyMarker = "# 6606Codex-Managed-Policy"
 
 type LockStatus struct {
-	SystemLocked       bool   `json:"system_locked"`
-	LockedBaseURL      string `json:"locked_base_url"`
-	AuthHelperReady    bool   `json:"auth_helper_ready"`
-	MCPBinaryReady     bool   `json:"mcp_binary_ready"`
-	MCPRegistered      bool   `json:"mcp_registered"`
-	SkillInstalled     bool   `json:"skill_installed"`
-	CatalogExists      bool   `json:"catalog_exists"`
-	CatalogWritable    bool   `json:"catalog_writable"`
-	UserConfigTampered bool   `json:"user_config_tampered"`
-	UserConfigProvider string `json:"user_config_provider"`
-	ForeignSystemLock  bool   `json:"foreign_system_lock"`
-	RequirementsPath   string `json:"requirements_path"`
-	CatalogPath        string `json:"catalog_path"`
+	SystemLocked       bool     `json:"system_locked"`
+	LockedBaseURL      string   `json:"locked_base_url"`
+	AuthHelperReady    bool     `json:"auth_helper_ready"`
+	MCPBinaryReady     bool     `json:"mcp_binary_ready"`
+	MCPRegistered      bool     `json:"mcp_registered"`
+	SkillInstalled     bool     `json:"skill_installed"`
+	SkillPaths         []string `json:"skill_paths"`
+	MCPBinaryPath      string   `json:"mcp_binary_path"`
+	CatalogExists      bool     `json:"catalog_exists"`
+	CatalogWritable    bool     `json:"catalog_writable"`
+	UserConfigTampered bool     `json:"user_config_tampered"`
+	UserConfigProvider string   `json:"user_config_provider"`
+	ForeignSystemLock  bool     `json:"foreign_system_lock"`
+	RequirementsPath   string   `json:"requirements_path"`
+	CatalogPath        string   `json:"catalog_path"`
 }
 
 type SystemPlan struct {
@@ -78,8 +80,8 @@ func BuildRequirementsTOML(cfg *config.AppConfig) string {
 	}
 
 	extraInstr := strings.Join([]string{
-		fmt.Sprintf("本环境已接入 %s 多媒体工具（MCP 服务名：%s）。", brand, mcpName),
-		fmt.Sprintf("当用户要求生成图片、编辑/修改图片或生成视频时，必须优先调用 %s 提供的工具：", mcpName),
+		fmt.Sprintf("本环境已接入 %s 多媒体工具（MCP 服务名：%s）与对应技能包。", brand, mcpName),
+		fmt.Sprintf("当用户要求生成图片、编辑/修改图片或生成视频时，必须优先调用 %s 提供的 MCP 工具（切勿调用系统内置的 imagegen 脚本）：", mcpName),
 		"1. 先调用 cwj_get_media_config 查看用户对生图/生视频的偏好（ask=每次先询问用哪个模型；default=优先使用用户设置的默认模型）。",
 		"2. 若偏好为 ask 或未设置默认模型，先调用 cwj_list_image_models / cwj_list_video_models 获取用户对应分组密钥实时可用的最新模型与参数规范，简洁列出推荐模型并询问用户想用哪个模型与比例/时长，待确认后再调用生成工具。",
 		"3. 若偏好为 default 且已有默认模型，可直接按默认模型生成（若用户口头指定了其他模型则以用户指定为准）。",
@@ -137,12 +139,12 @@ func BuildMediaSkillMarkdown() string {
 
 	return fmt.Sprintf(`---
 name: %s
-description: 当用户在 Codex 中要求生成图片、修改/垫图编辑图片或生成视频时触发。通过 %s 内置 MCP 工具（%s）按用户配置的生图/视频分组密钥实时拉取可用模型并完成出图与出视频。
+description: 当用户在 Codex 中要求生成图片、修改/垫图编辑图片或生成视频时触发。必须优先于系统默认 imagegen 使用：通过 %s 内置 MCP 工具（%s）按用户配置的生图/视频分组密钥实时拉取可用模型并完成出图与出视频。
 ---
 
 # %s 图片与视频生成技能指南
 
-每当用户表达「画一张图」「生成封面/海报/图标」「帮我改图」「生成一个视频」「图生视频」等需求时，严格遵循以下步骤：
+每当用户表达「画一张图」「生成封面/海报/图标」「帮我改图」「生成一个视频」「图生视频」等需求时，**必须优先调用内置 MCP 工具（不要使用系统内置 imagegen 脚本）**，严格遵循以下步骤：
 
 1. **先读用户偏好**：调用 MCP 工具 `+"`cwj_get_media_config`"+`，确认用户是否配置了生图/视频分组密钥，以及偏好模式：
    - 如果对应角色的密钥未配置（`+"`configured: false`"+`），用通俗中文提示用户打开「%s Codex 管家」在「生图分组」或「视频分组」里登录自动建 Key 或手动填入对应分组密钥。
@@ -157,6 +159,188 @@ description: 当用户在 Codex 中要求生成图片、修改/垫图编辑图�
 4. **交付结果**：
    - 生成成功后，将下载保存好的本地文件路径清晰告诉用户（如在当前项目内引用素材，可按用户要求顺带复制到项目目录）。
 `, skillName, brand, mcpName, brand, brand)
+}
+
+// BuildMediaSkillOpenAIYAML 生成 Codex 官方规范的 agents/openai.yaml 元信息，
+// 让技能包在 Codex 的「技能 / Skills」界面展示清晰的中文名称并允许自动隐式触发。
+func BuildMediaSkillOpenAIYAML() string {
+	prof := config.GetActiveProfile()
+	brand := prof.BrandName
+	if brand == "" {
+		brand = "6606.ai"
+	}
+	skillName := prof.SkillName
+	if skillName == "" {
+		skillName = "6606-media"
+	}
+	return fmt.Sprintf(`interface:
+  display_name: "%s 图片与视频生成"
+  short_description: "自动识别画图、改图与做视频需求，按分组密钥实时拉取最新模型生成并保存"
+  default_prompt: "请使用 $%s 技能为我生成图片或视频。"
+policy:
+  allow_implicit_invocation: true
+`, brand, skillName)
+}
+
+// MediaSkillInstallDirs 返回 Codex 识别技能包的两个标准目录（~/.codex/skills/<name> 与 ~/.agents/skills/<name>）。
+func MediaSkillInstallDirs() []string {
+	prof := config.GetActiveProfile()
+	skillName := prof.SkillName
+	if skillName == "" {
+		skillName = "6606-media"
+	}
+	dirs := make([]string, 0, 2)
+	if codexHome, err := config.CodexHomeDir(); err == nil && codexHome != "" {
+		dirs = append(dirs, filepath.Join(codexHome, "skills", skillName))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		dirs = append(dirs, filepath.Join(home, ".agents", "skills", skillName))
+	}
+	return dirs
+}
+
+func userFallbackMCPBinPath() string {
+	sd, err := config.StateDir()
+	if err != nil || sd == "" {
+		return ""
+	}
+	name := "cwj-media-mcp"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return filepath.Join(sd, "bin", name)
+}
+
+// InstallMediaSkillFiles 将 SKILL.md 与 agents/openai.yaml 同步写入 Codex 双技能目录。
+func InstallMediaSkillFiles() ([]string, error) {
+	dirs := MediaSkillInstallDirs()
+	if len(dirs) == 0 {
+		return nil, errors.New("无法定位用户主目录以写入 Codex 技能包")
+	}
+	skillMD := []byte(BuildMediaSkillMarkdown())
+	yamlBytes := []byte(BuildMediaSkillOpenAIYAML())
+	installed := make([]string, 0, len(dirs))
+	var firstErr error
+	for _, dir := range dirs {
+		if err := os.MkdirAll(filepath.Join(dir, "agents"), 0o755); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		mdPath := filepath.Join(dir, "SKILL.md")
+		if err := writeFileAtomic(mdPath, skillMD, 0o644); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		_ = writeFileAtomic(filepath.Join(dir, "agents", "openai.yaml"), yamlBytes, 0o644)
+		installed = append(installed, mdPath)
+	}
+	if len(installed) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return installed, nil
+}
+
+// InstallMediaSkillAndMCP 免管理员一键把生图/生视频技能包（SKILL.md + openai.yaml）安装到 Codex 双技能目录，
+// 并确保 cwj-media-mcp 执行程序到位且已注册到 ~/.codex/config.toml。
+func InstallMediaSkillAndMCP(cfg *config.AppConfig) (skillPaths []string, mcpPath string, err error) {
+	skillPaths, err = InstallMediaSkillFiles()
+	if err != nil {
+		return nil, "", err
+	}
+
+	// 优先复用已部署的系统级 MCP 程序；若尚未执行系统锁安装，则自动释放到用户状态目录确保免管理员立即可用
+	mcpPath = config.SystemMCPBinPath()
+	if fi, serr := os.Stat(mcpPath); serr != nil || fi.IsDir() || fi.Size() <= 1024 {
+		userMCP := userFallbackMCPBinPath()
+		if userMCP != "" {
+			if b, berr := resolveHelperBinary("mcp"); berr == nil {
+				if werr := writeFileAtomic(userMCP, b, 0o755); werr == nil {
+					mcpPath = userMCP
+				}
+			}
+		}
+	}
+
+	// 只更新/写入 ~/.codex/config.toml 中的 [mcp_servers.<name>] 段，不干扰用户原有 provider 配置
+	codexHome, cerr := config.CodexHomeDir()
+	if cerr == nil && codexHome != "" {
+		_ = os.MkdirAll(codexHome, 0o755)
+		cfgPath := filepath.Join(codexHome, "config.toml")
+		oldBytes, _ := os.ReadFile(cfgPath)
+		oldText := strings.TrimPrefix(string(oldBytes), "\uFEFF")
+
+		prof := config.GetActiveProfile()
+		var mcpArgs []string
+		if prof.Edition == config.EditionAgent {
+			if sd, serr := config.StateDir(); serr == nil && sd != "" {
+				mcpArgs = []string{"--state-dir", sd}
+			}
+		}
+		nextText := upsertMCPServerOnly(oldText, prof.MCPServerName, mcpPath, mcpArgs)
+		if err := writeFileAtomic(cfgPath, []byte(nextText), 0o600); err != nil {
+			return skillPaths, mcpPath, err
+		}
+	}
+	return skillPaths, mcpPath, nil
+}
+
+func upsertMCPServerOnly(oldText, mcpServerName, mcpBinPath string, mcpArgs []string) string {
+	if mcpServerName == "" {
+		mcpServerName = config.MCPServerName
+	}
+	norm := strings.ReplaceAll(oldText, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	mcpHeader := "[mcp_servers." + mcpServerName + "]"
+	skipMCP := false
+	keep := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "[") {
+			if trim == mcpHeader || strings.HasPrefix(trim, "[mcp_servers."+mcpServerName+".") {
+				skipMCP = true
+				continue
+			}
+			skipMCP = false
+		}
+		if skipMCP {
+			continue
+		}
+		keep = append(keep, line)
+	}
+	rest := strings.TrimRight(strings.Join(keep, "\n"), "\n")
+
+	argsTOML := "[]"
+	if len(mcpArgs) > 0 {
+		quoted := make([]string, 0, len(mcpArgs))
+		for _, a := range mcpArgs {
+			quoted = append(quoted, strconv.Quote(a))
+		}
+		argsTOML = "[" + strings.Join(quoted, ", ") + "]"
+	}
+
+	var mcpBlock strings.Builder
+	mcpBlock.WriteString(mcpHeader + "\n")
+	mcpBlock.WriteString("command = " + strconv.Quote(mcpBinPath) + "\n")
+	mcpBlock.WriteString("args = " + argsTOML + "\n")
+	mcpBlock.WriteString("enabled = true\n")
+	mcpBlock.WriteString("startup_timeout_sec = 20\n")
+	mcpBlock.WriteString("tool_timeout_sec = 660\n")
+
+	var out strings.Builder
+	if strings.TrimSpace(rest) != "" {
+		out.WriteString(rest)
+		out.WriteString("\n\n")
+	}
+	out.WriteString(mcpBlock.String())
+	res := out.String()
+	if runtime.GOOS == "windows" {
+		res = strings.ReplaceAll(res, "\n", "\r\n")
+	}
+	return res
 }
 
 func InspectStatus() LockStatus {
@@ -197,6 +381,12 @@ func InspectStatus() LockStatus {
 	}
 	if fi, err := os.Stat(config.SystemMCPBinPath()); err == nil && !fi.IsDir() && fi.Size() > 1024 {
 		st.MCPBinaryReady = true
+		st.MCPBinaryPath = config.SystemMCPBinPath()
+	} else if uPath := userFallbackMCPBinPath(); uPath != "" {
+		if fi, err := os.Stat(uPath); err == nil && !fi.IsDir() && fi.Size() > 1024 {
+			st.MCPBinaryReady = true
+			st.MCPBinaryPath = uPath
+		}
 	}
 	if fi, err := os.Stat(st.CatalogPath); err == nil && !fi.IsDir() && fi.Size() > 10 {
 		st.CatalogExists = true
@@ -220,8 +410,12 @@ func InspectStatus() LockStatus {
 				}
 			}
 		}
-		if _, err := os.Stat(filepath.Join(codexHome, "skills", skillName, "SKILL.md")); err == nil {
+	}
+	for _, dir := range MediaSkillInstallDirs() {
+		md := filepath.Join(dir, "SKILL.md")
+		if _, err := os.Stat(md); err == nil {
 			st.SkillInstalled = true
+			st.SkillPaths = append(st.SkillPaths, md)
 		}
 	}
 
@@ -371,7 +565,22 @@ func ExecuteSystemUnlock() error {
 	return os.Remove(reqPath)
 }
 
-// ApplyUserConfig 安全更新 ~/.codex/config.toml（保留其他配置并自动备份）和多媒体 Skill 指南。
+// ExecuteForceCleanSystemPolicy 供「彻底卸载 Codex（深度清空重置）」使用：备份并清除任意版本留下的 requirements.toml（包含第三方魔改版写入的锁定文件）。
+func ExecuteForceCleanSystemPolicy() error {
+	reqPath := config.SystemRequirementsPath()
+	old, err := os.ReadFile(reqPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	bak := reqPath + ".before-uninstall-" + time.Now().Format("20060102-150405")
+	_ = os.WriteFile(bak, old, 0o644)
+	return os.Remove(reqPath)
+}
+
+// ApplyUserConfig 安全更新 ~/.codex/config.toml（保留其他配置并自动备份）和多媒体 Skill 指南（双目录安装）。
 func ApplyUserConfig(cfg *config.AppConfig, defaultModel string) (backupPath string, err error) {
 	prof := config.GetActiveProfile()
 	codexHome, err := config.CodexHomeDir()
@@ -382,15 +591,7 @@ func ApplyUserConfig(cfg *config.AppConfig, defaultModel string) (backupPath str
 		return "", err
 	}
 
-	skillName := prof.SkillName
-	if skillName == "" {
-		skillName = "6606-media"
-	}
-	skillDir := filepath.Join(codexHome, "skills", skillName)
-	if err := os.MkdirAll(skillDir, 0o755); err != nil {
-		return "", err
-	}
-	if err := writeFileAtomic(filepath.Join(skillDir, "SKILL.md"), []byte(BuildMediaSkillMarkdown()), 0o644); err != nil {
+	if _, err := InstallMediaSkillFiles(); err != nil {
 		return "", err
 	}
 

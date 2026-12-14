@@ -42,6 +42,13 @@ func Detect(ctx context.Context) CodexStatus {
 	if err := exec.CommandContext(ctx, "/usr/bin/pgrep", "-ix", "Codex").Run(); err == nil {
 		st.Running = true
 	}
+	all := ScanAllCodexInstallations(ctx)
+	st.AllInstallations = all
+	for _, it := range all {
+		if !it.IsOfficial {
+			st.OtherVersionsCount++
+		}
+	}
 	return st
 }
 
@@ -160,4 +167,107 @@ func LaunchInstallerFile(ctx context.Context, pkgPath string) error {
 		return fmt.Errorf("未找到离线安装包: %s", pkgPath)
 	}
 	return exec.CommandContext(ctx, "/usr/bin/open", pkgPath).Start()
+}
+
+// ScanAllCodexInstallations 扫描 macOS 上全部已安装的 Codex.app、其他魔改版 .app 以及命令行 CLI。
+func ScanAllCodexInstallations(ctx context.Context) []InstalledCodexItem {
+	out := make([]InstalledCodexItem, 0, 4)
+	appDirs := []string{"/Applications", filepath.Join(os.Getenv("HOME"), "Applications")}
+	for _, dir := range appDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			name := e.Name()
+			low := strings.ToLower(name)
+			if !strings.HasSuffix(low, ".app") || !strings.Contains(low, "codex") {
+				continue
+			}
+			// 排除本管家与启动器自身
+			if strings.Contains(low, "6606codex") || strings.Contains(low, "codexlauncher") || strings.Contains(low, "codexagent") {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			ver := ""
+			if b, err := exec.CommandContext(ctx, "/usr/bin/defaults", "read", filepath.Join(full, "Contents", "Info.plist"), "CFBundleShortVersionString").Output(); err == nil {
+				ver = strings.TrimSpace(string(b))
+			}
+			isOfficial := name == "Codex.app"
+			kind := "其他/第三方 macOS 应用"
+			if isOfficial {
+				kind = "macOS 官方原版应用"
+			}
+			out = append(out, InstalledCodexItem{
+				Name:       strings.TrimSuffix(name, ".app"),
+				Version:    ver,
+				Kind:       kind,
+				Identifier: full,
+				Location:   full,
+				IsOfficial: isOfficial,
+			})
+		}
+	}
+	if p, err := exec.LookPath("codex"); err == nil && !strings.Contains(p, ".app/") {
+		out = append(out, InstalledCodexItem{
+			Name:       "codex CLI",
+			Kind:       "命令行 CLI 版",
+			Identifier: p,
+			Location:   p,
+			IsOfficial: false,
+		})
+	}
+	return out
+}
+
+// UninstallAllCodex 彻底卸载 macOS 上全部 Codex 应用、CLI 与缓存目录。
+func UninstallAllCodex(ctx context.Context, deepClean bool) (*UninstallReport, error) {
+	report := &UninstallReport{
+		RemovedItems: make([]string, 0, 8),
+		Warnings:     make([]string, 0, 4),
+	}
+	_ = StopRunningCodex(ctx)
+
+	for _, it := range ScanAllCodexInstallations(ctx) {
+		if strings.HasSuffix(strings.ToLower(it.Location), ".app") {
+			if err := os.RemoveAll(it.Location); err != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("未能直接删除 %s（可拖到废纸篓）: %v", it.Location, err))
+			} else {
+				report.RemovedItems = append(report.RemovedItems, fmt.Sprintf("已卸载应用: %s %s", it.Name, it.Version))
+			}
+		} else if it.Kind == "命令行 CLI 版" {
+			_ = exec.CommandContext(ctx, "npm", "uninstall", "-g", "@openai/codex").Run()
+			_ = exec.CommandContext(ctx, "pnpm", "remove", "-g", "@openai/codex").Run()
+			report.RemovedItems = append(report.RemovedItems, "已尝试清理全局 CLI: "+it.Location)
+		}
+	}
+
+	home := os.Getenv("HOME")
+	if home != "" {
+		cachePatterns := []string{
+			filepath.Join(home, "Library", "Application Support", "Codex"),
+			filepath.Join(home, "Library", "Logs", "Codex"),
+			filepath.Join(home, "Library", "Caches", "com.openai.codex*"),
+			filepath.Join(home, "Library", "Preferences", "com.openai.codex*.plist"),
+			filepath.Join(home, "Library", "Saved Application State", "com.openai.codex*"),
+			filepath.Join(home, "Library", "WebKit", "com.openai.codex*"),
+		}
+		for _, pat := range cachePatterns {
+			matches, _ := filepath.Glob(pat)
+			for _, m := range matches {
+				if err := os.RemoveAll(m); err == nil {
+					report.RemovedItems = append(report.RemovedItems, "已清理缓存: "+filepath.Base(m))
+				}
+			}
+		}
+	}
+
+	if deepClean {
+		rem, warn := CleanUserCodexData(true)
+		report.RemovedItems = append(report.RemovedItems, rem...)
+		report.Warnings = append(report.Warnings, warn...)
+	}
+
+	report.Remaining = ScanAllCodexInstallations(ctx)
+	return report, nil
 }

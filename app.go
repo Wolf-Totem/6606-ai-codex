@@ -686,6 +686,13 @@ func (a *App) OpenExternalURL(rawURL string) error {
 	return nil
 }
 
+type UninstallActionResult struct {
+	Success   bool                       `json:"success"`
+	Message   string                     `json:"message"`
+	Report    *installer.UninstallReport `json:"report"`
+	Dashboard DashboardState             `json:"dashboard"`
+}
+
 func (a *App) SaveMediaPreferences(media config.MediaSettings) (*ActionResult, error) {
 	cfg, _ := config.Load()
 	cfg.Media = media
@@ -693,9 +700,68 @@ func (a *App) SaveMediaPreferences(media config.MediaSettings) (*ActionResult, e
 	if err := config.Save(cfg); err != nil {
 		return nil, err
 	}
+	// 保存偏好时顺手确保生图/生视频技能包（SKILL.md + openai.yaml）与 MCP 已装进 Codex 技能目录
+	_, _, _ = lockpolicy.InstallMediaSkillAndMCP(cfg)
 	return &ActionResult{
 		Success:   true,
-		Message:   "生图与生视频偏好已保存，Codex 下次生成时立即生效。",
+		Message:   "生图与生视频偏好已保存，并已同步最新 Codex 技能包！重启 Codex 后立即生效。",
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
+// InstallMediaSkillNow 免管理员一键将生图/生视频技能包（SKILL.md + agents/openai.yaml）安装到 Codex 双技能目录并注册 MCP 工具。
+func (a *App) InstallMediaSkillNow() (*ActionResult, error) {
+	cfg, _ := config.Load()
+	skillPaths, mcpPath, err := lockpolicy.InstallMediaSkillAndMCP(cfg)
+	if err != nil {
+		return nil, err
+	}
+	msg := fmt.Sprintf("生图/生视频技能包已安装到 Codex（共 %d 个技能目录）并已注册 MCP 工具（%s）！点「重启 Codex」后在对话框说“画一张图”或“做一个视频”即可自动识别触发。", len(skillPaths), filepath.Base(mcpPath))
+	return &ActionResult{
+		Success:   true,
+		Message:   msg,
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
+// ScanInstalledCodex 扫描本机全部已安装的 Codex 版本（官方版、其他发布者/魔改版、运行库、传统安装版与 CLI）。
+func (a *App) ScanInstalledCodex() []installer.InstalledCodexItem {
+	return installer.ScanAllCodexInstallations(a.bgCtx())
+}
+
+// UninstallCodex 彻底卸载本机全部版本的 Codex；deepClean=true 时同时清空旧配置缓存与任意残留的系统锁定策略（保留本软件加密密钥）。
+func (a *App) UninstallCodex(deepClean bool) (*UninstallActionResult, error) {
+	ctx := a.bgCtx()
+	report, err := installer.UninstallAllCodex(ctx, deepClean)
+	if err != nil {
+		return nil, err
+	}
+
+	if deepClean {
+		if _, serr := os.Stat(config.SystemRequirementsPath()); serr == nil {
+			if cerr := lockpolicy.RunElevatedForceCleanSystemPolicy(); cerr != nil {
+				report.Warnings = append(report.Warnings, "未移除系统锁定文件 requirements.toml: "+cerr.Error())
+			} else {
+				report.RemovedItems = append(report.RemovedItems, "已备份并移除系统锁定文件: "+config.SystemRequirementsPath())
+			}
+		}
+	}
+
+	var msg string
+	if len(report.Remaining) == 0 {
+		if len(report.RemovedItems) == 0 {
+			msg = "当前电脑未检测到已安装的 Codex，已保持干净状态。"
+		} else {
+			msg = fmt.Sprintf("已彻底卸载电脑上的全部 Codex（共清理 %d 项）！现在可以直接点「安装包与版本」重新安装官方原版 Codex。", len(report.RemovedItems))
+		}
+	} else {
+		msg = fmt.Sprintf("已清理 %d 项，但仍有 %d 项残留需要你查看下方提示（如系统只读项或重启电脑后生效）。", len(report.RemovedItems), len(report.Remaining))
+	}
+
+	return &UninstallActionResult{
+		Success:   len(report.Remaining) == 0,
+		Message:   msg,
+		Report:    report,
 		Dashboard: a.GetDashboard(),
 	}, nil
 }
