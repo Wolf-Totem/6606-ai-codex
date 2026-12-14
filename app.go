@@ -18,6 +18,7 @@ import (
 	"github.com/6606ai/6606codex/internal/installer"
 	"github.com/6606ai/6606codex/internal/lockpolicy"
 	"github.com/6606ai/6606codex/internal/mcpserver"
+	"github.com/6606ai/6606codex/internal/notice"
 	"github.com/6606ai/6606codex/internal/secret"
 	"github.com/6606ai/6606codex/internal/tray"
 	"github.com/6606ai/6606codex/internal/updater"
@@ -37,6 +38,7 @@ type App struct {
 	tray           tray.Controller
 	trayNotified   bool
 	lastUpdateInfo *updater.UpdateCheckResult
+	lastNoticeURL  string
 }
 
 func NewApp(edition config.Edition, version string, autoStarted bool) *App {
@@ -761,6 +763,29 @@ func (a *App) SetAutoCheckUpdate(enabled bool) (*ActionResult, error) {
 		Message:   msg,
 		Dashboard: a.GetDashboard(),
 	}, nil
+}
+
+// GetAnnouncement 获取当前版本对应的流动醒目公告（主站单独拉 main，所有代理站启动器统一拉 launcher）。
+func (a *App) GetAnnouncement() notice.Announcement {
+	ann := notice.FetchForEdition(a.bgCtx(), a.edition)
+	if strings.HasPrefix(strings.TrimSpace(ann.LinkURL), "https://") {
+		a.lastNoticeURL = strings.TrimSpace(ann.LinkURL)
+	} else {
+		a.lastNoticeURL = ""
+	}
+	return ann
+}
+
+// OpenNoticeLink 安全打开来自官方公告配置中的跳转链接。
+func (a *App) OpenNoticeLink() error {
+	target := strings.TrimSpace(a.lastNoticeURL)
+	if !strings.HasPrefix(target, "https://") {
+		return errors.New("当前公告未设置跳转链接")
+	}
+	if a.ctx != nil {
+		wailsRuntime.BrowserOpenURL(a.ctx, target)
+	}
+	return nil
 }
 
 func (a *App) OpenExternalURL(rawURL string) error {

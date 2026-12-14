@@ -180,6 +180,17 @@ export interface UpdateProgress {
   message: string;
 }
 
+export interface Announcement {
+  enabled: boolean;
+  level: "promo" | "info" | "warn" | "urgent" | string;
+  badge: string;
+  text: string;
+  link_url: string;
+  link_text: string;
+  closable: boolean;
+  updated_at?: string;
+}
+
 export interface DashboardState {
   site: SiteView;
   config: AppConfig;
@@ -250,6 +261,8 @@ declare global {
           DownloadAndInstallAppUpdate(): Promise<ActionResult>;
           SkipAppUpdateVersion(version: string): Promise<ActionResult>;
           SetAutoCheckUpdate(enabled: boolean): Promise<ActionResult>;
+          GetAnnouncement(): Promise<Announcement>;
+          OpenNoticeLink(): Promise<void>;
           QuitApp(): Promise<void>;
           OpenExternalURL(rawURL: string): Promise<void>;
           SaveMediaPreferences(media: MediaSettings): Promise<ActionResult>;
@@ -314,6 +327,8 @@ export const api = {
   downloadAndInstallAppUpdate: () => backend().DownloadAndInstallAppUpdate(),
   skipAppUpdateVersion: (version: string) => backend().SkipAppUpdateVersion(version),
   setAutoCheckUpdate: (enabled: boolean) => backend().SetAutoCheckUpdate(enabled),
+  getAnnouncement: () => backend().GetAnnouncement(),
+  openNoticeLink: () => backend().OpenNoticeLink(),
   quitApp: () => backend().QuitApp(),
   openExternalURL: (url: string) => backend().OpenExternalURL(url),
   saveMediaPreferences: (media: MediaSettings) => backend().SaveMediaPreferences(media),

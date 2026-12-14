@@ -18,7 +18,7 @@ import (
 var buildEdition = "main"
 
 // appVersion 通过编译参数 -ldflags "-X main.appVersion=1.0.4" 在发版时自动注入。
-var appVersion = "1.0.4"
+var appVersion = "1.0.5"
 
 //go:embed all:frontend/dist
 var frontendAssets embed.FS

@@ -15,6 +15,7 @@ import {
   Image as ImageIcon,
   KeyRound,
   LogOut,
+  Megaphone,
   MessageSquareCode,
   Package,
   Play,
@@ -30,6 +31,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  Announcement,
   api,
   CodexManifest,
   DashboardState,
@@ -86,6 +88,10 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [autoCheckedOnce, setAutoCheckedOnce] = useState(false);
+
+  // 顶部流动醒目公告（主站单独一条，所有代理站启动器统一一条）
+  const [announcement, setAnnouncement] = useState<Announcement | null>(null);
+  const [noticeDismissed, setNoticeDismissed] = useState(false);
 
   // Codex 启动器首次未配置 site.json 时的域名输入
   const [siteDomainInput, setSiteDomainInput] = useState("");
@@ -167,6 +173,10 @@ export default function App() {
 
   useEffect(() => {
     refresh();
+    api
+      .getAnnouncement()
+      .then((ann) => setAnnouncement(ann))
+      .catch(() => {});
     const offDl = api.onDownloadProgress((p) => {
       setDlProgress(p);
       if (p.status === "done") {
@@ -929,6 +939,39 @@ export default function App() {
       </aside>
 
       <main className="main">
+        {/* 顶部流动醒目公告（主站与代理站分开下发；鼠标悬停暂停滚动） */}
+        {announcement?.enabled && announcement.text && !noticeDismissed && (
+          <div className={`notice-bar level-${announcement.level || "promo"}`} title="鼠标悬停可暂停滚动阅读">
+            <span className="notice-badge">
+              <span className="notice-dot" />
+              <Megaphone size={12} />
+              {announcement.badge || "系统公告"}
+            </span>
+            <div className="notice-marquee-viewport">
+              <div className="notice-marquee-track">
+                <span className="notice-marquee-item">{announcement.text}</span>
+                <span className="notice-marquee-item" aria-hidden="true">
+                  {announcement.text}
+                </span>
+              </div>
+            </div>
+            {announcement.link_url && (
+              <button className="notice-link" onClick={() => api.openNoticeLink()}>
+                {announcement.link_text || "查看详情"} <ExternalLink size={11} />
+              </button>
+            )}
+            {announcement.closable && (
+              <button
+                className="notice-close"
+                title="本次隐藏公告"
+                onClick={() => setNoticeDismissed(true)}
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="topbar">
           <div>
             <h1 className="page-title">
@@ -966,6 +1009,10 @@ export default function App() {
                   } else {
                     await refresh();
                   }
+                  api
+                    .getAnnouncement()
+                    .then((ann) => setAnnouncement(ann))
+                    .catch(() => {});
                 })
               }
             >

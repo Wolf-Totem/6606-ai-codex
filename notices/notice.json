@@ -1,0 +1,21 @@
+{
+  "updated_at": "2026-12-14 09:10 UTC",
+  "main": {
+    "enabled": true,
+    "level": "promo",
+    "badge": "6606 官方公告",
+    "text": "欢迎使用 6606.ai Codex 管家！已全面升级 R2 国内极速直连下载、自动检查更新提醒、一键彻底卸载多版本冲突，以及对话框原生画图/做视频技能包，推荐绑定 0.4X 对话分组享超值倍率！",
+    "link_url": "https://www.6606.ai",
+    "link_text": "前往 6606.ai",
+    "closable": true
+  },
+  "launcher": {
+    "enabled": true,
+    "level": "info",
+    "badge": "系统公告",
+    "text": "欢迎使用 Codex 启动器！已支持 R2 极速直连下载官方原版 Codex、自动同步最新模型、对话框原生生图/生视频技能包，以及右下角托盘静默运行与自动检查更新！",
+    "link_url": "",
+    "link_text": "",
+    "closable": true
+  }
+}
