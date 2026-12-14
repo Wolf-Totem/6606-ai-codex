@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	DefaultNoticeURL  = "https://dl.6606.ai/app/notice.json"
-	FallbackNoticeURL = "https://www.6606.ai/downloads/app/notice.json"
+	// PrimaryAdminNoticeURL 优先直连 6606 后台「Codex 管理工具」实时下发接口（保存即生效，免发版）。
+	PrimaryAdminNoticeURL = "https://www.6606.ai/api/codex-client/notice"
+	DefaultNoticeURL      = "https://dl.6606.ai/app/notice.json"
+	FallbackNoticeURL     = "https://www.6606.ai/downloads/app/notice.json"
 )
 
 // Announcement 单条流动醒目公告配置。
@@ -57,9 +59,9 @@ func defaultAnnouncement(edition config.Edition) Announcement {
 }
 
 // FetchForEdition 按当前版本（主站版 / 代理站启动器版）拉取对应流动公告：
-// 优先从 R2 加速桶拉取，失败自动切服务器兜底，离线时使用内置默认欢迎公告。
+// 优先直连后台实时管理接口（保存后秒级生效），不可达时自动降级到 R2 加速桶与服务器兜底，离线使用内置欢迎公告。
 func FetchForEdition(ctx context.Context, edition config.Edition) Announcement {
-	urls := []string{DefaultNoticeURL, FallbackNoticeURL}
+	urls := []string{PrimaryAdminNoticeURL, DefaultNoticeURL, FallbackNoticeURL}
 	for _, u := range urls {
 		if bundle, err := fetchBundle(ctx, u); err == nil && bundle != nil {
 			var chosen Announcement
@@ -112,6 +114,9 @@ func fetchBundle(ctx context.Context, rawURL string) (*NoticeBundle, error) {
 	var b NoticeBundle
 	if err := json.NewDecoder(resp.Body).Decode(&b); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(b.UpdatedAt) == "" && strings.TrimSpace(b.Main.Badge) == "" && strings.TrimSpace(b.Launcher.Badge) == "" && strings.TrimSpace(b.Main.Text) == "" && strings.TrimSpace(b.Launcher.Text) == "" {
+		return nil, errors.New("invalid notice bundle")
 	}
 	return &b, nil
 }

@@ -17,8 +17,8 @@ import (
 // buildEdition 通过编译参数 -ldflags "-X main.buildEdition=agent" 切换为主站版（main）或 Codex 启动器版（agent）。
 var buildEdition = "main"
 
-// appVersion 通过编译参数 -ldflags "-X main.appVersion=1.0.4" 在发版时自动注入。
-var appVersion = "1.0.5"
+// appVersion 通过编译参数 -ldflags "-X main.appVersion=1.0.6" 在发版时自动注入。
+var appVersion = "1.0.6"
 
 //go:embed all:frontend/dist
 var frontendAssets embed.FS

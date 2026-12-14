@@ -27,9 +27,9 @@ func TestCompareVersions(t *testing.T) {
 }
 
 func TestUpdateURLsUseR2AndServerNeverGitHub(t *testing.T) {
-	for _, u := range []string{DefaultAppManURL, FallbackAppManURL} {
-		if strings.Contains(strings.ToLower(u), "github.com") {
-			t.Fatalf("app update URL must not depend on GitHub: %s", u)
+	for _, u := range []string{PrimaryAdminAppManURL, DefaultAppManURL, FallbackAppManURL} {
+		if !strings.HasPrefix(u, "https://") || strings.Contains(strings.ToLower(u), "github.com") {
+			t.Fatalf("app update URL must be HTTPS and not depend on GitHub: %s", u)
 		}
 	}
 	assets := []AppAssetItem{

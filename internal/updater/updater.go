@@ -22,10 +22,12 @@ import (
 )
 
 const (
-	R2AppBaseURL      = "https://dl.6606.ai/app"
-	ServerAppBaseURL  = "https://www.6606.ai/downloads/app"
-	DefaultAppManURL  = R2AppBaseURL + "/app-manifest.json"
-	FallbackAppManURL = ServerAppBaseURL + "/app-manifest.json"
+	// PrimaryAdminAppManURL 优先直连后台「Codex 管理工具」合并清单（R2 最新安装包 + 后台强制更新/文案覆盖）。
+	PrimaryAdminAppManURL = "https://www.6606.ai/api/codex-client/app-manifest"
+	R2AppBaseURL          = "https://dl.6606.ai/app"
+	ServerAppBaseURL      = "https://www.6606.ai/downloads/app"
+	DefaultAppManURL      = R2AppBaseURL + "/app-manifest.json"
+	FallbackAppManURL     = ServerAppBaseURL + "/app-manifest.json"
 )
 
 type AppAssetItem struct {
@@ -139,6 +141,7 @@ func CheckForUpdate(ctx context.Context, currentVersion string, edition config.E
 		label string
 	}
 	candidates := []cand{
+		{url: PrimaryAdminAppManURL, label: "云端实时节点"},
 		{url: DefaultAppManURL, label: "R2 加速节点"},
 		{url: serverAppDirURL() + "/app-manifest.json", label: "服务器兜底节点"},
 	}
@@ -153,7 +156,7 @@ func CheckForUpdate(ctx context.Context, currentVersion string, edition config.E
 		}
 		seen[c.url] = true
 		m, err := fetchAppManifest(ctx, c.url)
-		if err == nil && m != nil && strings.TrimSpace(m.Version) != "" {
+		if err == nil && m != nil && strings.TrimSpace(m.Version) != "" && len(m.Assets) > 0 {
 			manifest = m
 			sourceLabel = c.label
 			break

@@ -20,7 +20,9 @@ func TestDefaultNoticeSeparationAndWhiteLabel(t *testing.T) {
 	if strings.Contains(strings.ToLower(launcherNotice.Text+launcherNotice.Badge+launcherNotice.LinkURL), "6606") {
 		t.Fatalf("launcher notice must stay white-label without 6606: %+v", launcherNotice)
 	}
-	if strings.Contains(DefaultNoticeURL, "github.com") || strings.Contains(FallbackNoticeURL, "github.com") {
-		t.Fatalf("notice URLs must not depend on GitHub")
+	for _, u := range []string{PrimaryAdminNoticeURL, DefaultNoticeURL, FallbackNoticeURL} {
+		if !strings.HasPrefix(u, "https://") || strings.Contains(u, "github.com") {
+			t.Fatalf("notice URL must be HTTPS and not depend on GitHub: %s", u)
+		}
 	}
 }
