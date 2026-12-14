@@ -63,6 +63,8 @@ func NewApp(edition config.Edition, version string, autoStarted bool) *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	// 启动时顺手清理上次自动更新可能残留的 .old / .new 文件
+	updater.CleanupLeftoverFiles()
 	if a.edition == config.EditionAgent {
 		// 后台联网同步站点名称、Logo、文档和专属线路，完成后主动推送刷新前端界面，不阻塞窗口启动
 		go a.loadAndSyncAgentProfile(ctx)
@@ -990,8 +992,11 @@ func (a *App) DownloadAndInstallAppUpdate() (*ActionResult, error) {
 	})
 	if needQuit {
 		go func() {
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(400 * time.Millisecond)
 			a.QuitApp()
+			// 兜底确保旧进程在 1.5 秒内彻底退出，彻底释放 SingleInstanceLock 让新版自动拉起
+			time.Sleep(1500 * time.Millisecond)
+			os.Exit(0)
 		}()
 	}
 

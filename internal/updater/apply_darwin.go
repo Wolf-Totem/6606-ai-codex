@@ -10,6 +10,14 @@ import (
 	"strings"
 )
 
+// CleanupLeftoverFiles 启动时顺手清理上次自动更新残留的 .old 包。
+func CleanupLeftoverFiles() {
+	exe, _ := os.Executable()
+	if idx := strings.Index(exe, ".app/Contents/MacOS"); idx > 0 {
+		_ = os.RemoveAll(exe[:idx+4] + ".old")
+	}
+}
+
 // ApplyDownloadedUpdate 在 macOS 上自动处理 .dmg 或 .zip 更新包：
 // 若当前运行于可写的 .app 包内，自动替换 .app（保留同目录 site.json）并重启；否则直接打开安装包交给用户拖入应用程序。
 func ApplyDownloadedUpdate(downloadedPath string) (needQuit bool, message string, err error) {
@@ -44,6 +52,10 @@ if [ -n "$NEWAPP" ] && [ -d "$NEWAPP" ]; then
   rm -rf "$TARGET.old"
   mv "$TARGET" "$TARGET.old"
   ditto "$NEWAPP" "$TARGET"
+  if [ -f "$TARGET.old/Contents/Resources/site.json" ]; then
+    mkdir -p "$TARGET/Contents/Resources"
+    cp "$TARGET.old/Contents/Resources/site.json" "$TARGET/Contents/Resources/site.json"
+  fi
   xattr -cr "$TARGET" 2>/dev/null || true
   rm -rf "$TARGET.old"
   open "$TARGET"
