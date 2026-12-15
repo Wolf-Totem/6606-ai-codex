@@ -448,6 +448,10 @@ export default function App() {
     try {
       const m = await api.fetchCodexVersions();
       setManifest(m);
+      api
+        .checkCodexUpdate()
+        .then((cu) => setCodexUpdate(cu))
+        .catch(() => {});
     } catch (e: any) {
       notify("err", String(e?.message || e));
     } finally {
@@ -520,10 +524,7 @@ export default function App() {
           `检测到官方 Codex 新版本 v${res.latest_version}（本机当前 v${res.installed_version}），点击首页蓝色横幅即可一键更新！`
         );
       } else if (res.up_to_date) {
-        notify(
-          "ok",
-          `你的官方 Codex 已是最新版本（本机 v${res.installed_version}，云端同步最新 v${res.latest_version}），无需重复下载！`
-        );
+        notify("ok", `当前官方 Codex 已是最新版（v${res.installed_version}），无需更新！`);
       } else {
         notify("ok", `本机已安装官方 Codex v${res.installed_version}。`);
       }
@@ -2281,6 +2282,12 @@ export default function App() {
                   <span className={`badge ${codex.installed ? "ok" : "warn"}`}>
                     {codex.installed ? `已安装 v${codex.version || "官方版"}` : "尚未安装"}
                   </span>
+                  {codex.installed && codexUpdate?.up_to_date && (
+                    <span className="badge ok">已是最新版</span>
+                  )}
+                  {codex.installed && codexUpdate?.has_update && (
+                    <span className="badge warn">可升级 v{codexUpdate.latest_version}</span>
+                  )}
                   <span className={`badge ${codex.running ? "warn" : "muted"}`}>
                     {codex.running ? "运行中" : "未运行"}
                   </span>
@@ -2292,15 +2299,20 @@ export default function App() {
                 </div>
               </div>
               <p className="card-sub">
-                集中管理官方原版 Codex 的下载与版本切换、正常关闭/重启进程，以及一键彻底卸载其他或第三方版本。
+                集中管理官方原版 Codex 的版本检查、正常关闭/重启进程，以及一键彻底卸载其他或第三方版本。
               </p>
               <div className="row">
                 <button
-                  className={`btn ${codex.installed ? "" : "btn-primary"}`}
+                  className={`btn ${!codex.installed || codexUpdate?.has_update ? "btn-primary" : ""}`}
                   disabled={!!busy}
                   onClick={openVersionCenter}
                 >
-                  <Download size={15} /> 安装包与版本（下载/升级）
+                  <Download size={15} />{" "}
+                  {!codex.installed
+                    ? "下载并安装 Codex"
+                    : codexUpdate?.has_update
+                    ? `升级到新版 v${codexUpdate.latest_version}`
+                    : "安装包与版本中心"}
                 </button>
                 <button
                   className="btn btn-danger"
@@ -2641,7 +2653,15 @@ export default function App() {
       />
 
       {/* ==================== Codex 官方安装包与版本选择弹窗 ==================== */}
-      {versionModalOpen && (
+      {versionModalOpen && (() => {
+        const hasNewerInManifest =
+          !!manifest &&
+          manifest.packages.some((pkg) =>
+            !codex.installed || !codex.version ? true : compareVersionNums(pkg.version, codex.version) > 0
+          );
+        const modalIsUpToDate =
+          codex.installed && !!codex.version && !loadingManifest && !hasNewerInManifest;
+        return (
         <div className="modal-mask" onClick={() => setVersionModalOpen(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
@@ -2655,28 +2675,42 @@ export default function App() {
 
             <div
               style={{
-                background: "#f8fafc",
-                border: "1px solid #e2e8f0",
+                background: modalIsUpToDate ? "#f0fdf4" : "#f8fafc",
+                border: `1px solid ${modalIsUpToDate ? "#bbf7d0" : "#e2e8f0"}`,
                 borderRadius: 10,
                 padding: "10px 12px",
                 marginBottom: 14,
                 fontSize: 13,
+                color: modalIsUpToDate ? "#166534" : "#0f172a",
               }}
             >
-              本机当前状态：
-              <strong>
-                {codex.installed ? `已安装官方原版 v${codex.version}` : "尚未安装 Codex"}
-              </strong>
-              <span style={{ color: "#64748b", marginLeft: 8 }}>
-                （系统：{platformName} · 优先 R2 加速下载，异常自动切服务器，下完自动打开安装）
-              </span>
+              {modalIsUpToDate ? (
+                <>
+                  <strong>✅ 本机已安装官方原版 v{codex.version}，当前已是最新版，无需更新！</strong>
+                  <span style={{ color: "#15803d", marginLeft: 6 }}>
+                    （系统：{platformName}）
+                  </span>
+                </>
+              ) : (
+                <>
+                  本机当前状态：
+                  <strong>
+                    {codex.installed ? `已安装官方原版 v${codex.version}` : "尚未安装 Codex"}
+                  </strong>
+                  <span style={{ color: "#64748b", marginLeft: 8 }}>
+                    （系统：{platformName} · 优先 R2 加速下载，异常自动切服务器，下完自动打开安装）
+                  </span>
+                </>
+              )}
             </div>
 
             <div className="row" style={{ marginBottom: 14 }}>
-              <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={handleOfficialInstantInstall}>
-                <Download size={14} />
-                {dash.platform === "darwin" ? "直下 OpenAI 官方最新 .dmg" : "用微软商店(winget)一键装/更最新版"}
-              </button>
+              {!modalIsUpToDate && (
+                <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={handleOfficialInstantInstall}>
+                  <Download size={14} />
+                  {dash.platform === "darwin" ? "直下 OpenAI 官方最新 .dmg" : "用微软商店(winget)一键装/更最新版"}
+                </button>
+              )}
               <button
                 className="btn btn-sm"
                 disabled={!!busy}
@@ -2701,7 +2735,9 @@ export default function App() {
             </div>
 
             <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 8 }}>
-              可选官方离线安装包版本（下载到当前目录后自动打开安装）：
+              {modalIsUpToDate
+                ? "云端已同步的官方离线安装包清单（本机已是最新，仅在需要降级时下载旧版）："
+                : "可选官方离线安装包版本（下载到当前目录后自动打开安装）："}
             </div>
 
             {loadingManifest ? (
@@ -2725,7 +2761,7 @@ export default function App() {
                         <strong>{pkg.version}</strong>
                         {!codex.installed && pkg.is_latest && <span className="badge ok">官方最新版</span>}
                         {codex.installed && isNewer && <span className="badge ok">可升级新版</span>}
-                        {isSame && <span className="badge info">已安装此版本（当前最新）</span>}
+                        {isSame && <span className="badge ok">已是最新版</span>}
                         {isOlder && <span className="badge muted">低于本机版本（仅降级用）</span>}
                         {pkg.source_tag && <span className="badge info">{pkg.source_tag}</span>}
                         {pkg.size_mb && pkg.size_mb > 0 && (
@@ -2740,30 +2776,39 @@ export default function App() {
                         <div style={{ fontSize: 12, color: "#475569", marginTop: 3 }}>{pkg.notes}</div>
                       )}
                     </div>
-                    <button
-                      className={`btn btn-sm ${isNewer ? "btn-primary" : ""}`}
-                      style={{ flexShrink: 0 }}
-                      disabled={!!busy}
-                      onClick={() => handleDownloadVersion(pkg.url, pkg.filename)}
-                    >
-                      <Download size={13} />
-                      {pkg.url.startsWith("local://")
-                        ? "打开安装"
-                        : isOlder
-                        ? "下载此旧版"
-                        : isSame
-                        ? "重新下载"
-                        : codex.installed
-                        ? "下载并升级"
-                        : "下载并安装"}
-                    </button>
+                    {isSame ? (
+                      <span
+                        className="badge ok"
+                        style={{ flexShrink: 0, padding: "6px 12px", fontSize: 12.5 }}
+                      >
+                        <Check size={13} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+                        当前已是最新版
+                      </span>
+                    ) : (
+                      <button
+                        className={`btn btn-sm ${isNewer ? "btn-primary" : ""}`}
+                        style={{ flexShrink: 0 }}
+                        disabled={!!busy}
+                        onClick={() => handleDownloadVersion(pkg.url, pkg.filename)}
+                      >
+                        <Download size={13} />
+                        {pkg.url.startsWith("local://")
+                          ? "打开安装"
+                          : isOlder
+                          ? "降级下载此旧版"
+                          : codex.installed
+                          ? "下载并升级"
+                          : "下载并安装"}
+                      </button>
+                    )}
                   </div>
                 );
               })
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
       {/* ==================== 彻底卸载全部版本 Codex 弹窗 ==================== */}
       {uninstallModalOpen && (
         <div className="modal-mask" onClick={() => !busy && setUninstallModalOpen(false)}>
