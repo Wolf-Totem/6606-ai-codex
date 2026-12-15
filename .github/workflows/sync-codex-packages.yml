@@ -2,8 +2,8 @@ name: Sync Latest Official Codex Packages to R2
 
 on:
   schedule:
-    # 每天北京时间凌晨 04:00 自动从微软商店与 OpenAI 官方抓取最新原版 Codex 安装包并同步到 R2 加速桶
-    - cron: "0 20 * * *"
+    # 每 6 小时自动从微软商店与 OpenAI 官方抓取最新原版 Codex 安装包并同步到 R2 加速桶
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       windows_msix_url:
@@ -106,18 +106,19 @@ jobs:
               </s:Envelope>'''
               s_resp = html.unescape(post_soap(fe3, sync_xml))
 
-              chosen = None
+              candidates = []
               for blk in re.findall(r"<UpdateInfo>(.*?)</UpdateInfo>", s_resp, re.S):
                   mfn = re.search(r'PackageMoniker="(OpenAI\.Codex_([0-9.]+)_x64__[^"]+)"', blk)
                   mui = re.search(r'UpdateID="([0-9a-f-]+)"\s+RevisionNumber="(\d+)"', blk)
                   if mfn and mui:
-                      chosen = (mui.group(1), mui.group(2), mfn.group(2), mfn.group(1))
-                      break
-              if not chosen:
+                      vtuple = tuple(int(p) for p in mfn.group(2).split("."))
+                      candidates.append((vtuple, mui.group(1), mui.group(2), mfn.group(2), mfn.group(1)))
+              if not candidates:
                   raise RuntimeError("Could not find OpenAI.Codex x64 MSIX in Microsoft Store sync")
 
-              uid, rev, ver, moniker = chosen
-              print(f"Found official Windows Codex: {moniker} (v{ver})")
+              candidates.sort(key=lambda x: x[0], reverse=True)
+              _, uid, rev, ver, moniker = candidates[0]
+              print(f"Found latest official Windows Codex (out of {len(candidates)} candidate(s)): {moniker} (v{ver})")
 
               ext_xml = f'''<s:Envelope xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:s="http://www.w3.org/2003/05/soap-envelope">
                 <s:Header><a:Action s:mustUnderstand="1">http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService/GetExtendedUpdateInfo2</a:Action><a:MessageID>urn:uuid:33333333-3333-3333-3333-333333333333</a:MessageID><a:To s:mustUnderstand="1">{fe3_sec}</a:To>{sec_hdr}</s:Header>
@@ -167,12 +168,22 @@ jobs:
           Write-Host "Authenticode Signature Status: $($sig.Status) | Signer: $($sig.SignerCertificate.Subject)"
           if ($sig.Status -ne "Valid") { throw "MSIX digital signature is not valid: $($sig.Status)" }
 
+          # 降低并发分片数并启用 3 次重试，避免 Cloudflare R2 大文件分片上传偶发 InvalidPart
+          aws configure set default.s3.max_concurrent_requests 2
+          aws configure set default.s3.multipart_chunksize 32MB
+          aws configure set default.s3.multipart_threshold 64MB
+
           # 上传带版本号文件 + 最新版别名 ChatGPT-x64.msix 到 R2
           foreach ($f in @($msix.FullName, (Join-Path (Resolve-Path pkg-win) "ChatGPT-x64.msix"))) {
             $name = Split-Path -Leaf $f
-            Write-Host "Uploading $name to s3://$env:R2_BUCKET/codex/$name ..."
-            aws s3 cp $f "s3://$env:R2_BUCKET/codex/$name" --endpoint-url $env:R2_ENDPOINT --cache-control "public, max-age=86400"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $uploaded = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              Write-Host "Uploading $name to s3://$env:R2_BUCKET/codex/$name (attempt $attempt/3) ..."
+              aws s3 cp $f "s3://$env:R2_BUCKET/codex/$name" --endpoint-url $env:R2_ENDPOINT --cache-control "public, max-age=86400"
+              if ($LASTEXITCODE -eq 0) { $uploaded = $true; break }
+              Start-Sleep -Seconds 5
+            }
+            if (-not $uploaded) { throw "Failed to upload $name to R2 after 3 attempts" }
           }
 
   sync-macos:
@@ -242,14 +253,29 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           brew install awscli >/dev/null 2>&1 || true
+          aws configure set default.s3.max_concurrent_requests 2
+          aws configure set default.s3.multipart_chunksize 32MB
+          aws configure set default.s3.multipart_threshold 64MB
           for f in "pkg-mac/${ARM_FILE}" "pkg-mac/${X64_FILE}" pkg-mac/Codex-arm64.dmg pkg-mac/Codex-amd64.dmg; do
             name="$(basename "$f")"
-            echo "Uploading ${name} to s3://${R2_BUCKET}/codex/${name} ..."
-            aws s3 cp "$f" "s3://${R2_BUCKET}/codex/${name}" --endpoint-url "${R2_ENDPOINT}" --cache-control "public, max-age=86400"
+            uploaded=0
+            for attempt in 1 2 3; do
+              echo "Uploading ${name} to s3://${R2_BUCKET}/codex/${name} (attempt ${attempt}/3) ..."
+              if aws s3 cp "$f" "s3://${R2_BUCKET}/codex/${name}" --endpoint-url "${R2_ENDPOINT}" --cache-control "public, max-age=86400"; then
+                uploaded=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$uploaded" -ne 1 ]; then
+              echo "Failed to upload ${name} after 3 attempts"
+              exit 1
+            fi
           done
 
   publish-manifest:
     needs: [sync-windows, sync-macos]
+    if: always() && (needs.sync-windows.result == 'success' || needs.sync-macos.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Update & upload codex-manifest.json to Cloudflare R2
@@ -290,14 +316,20 @@ jobs:
 
           existing = [it for it in data.get("packages", []) if "github.com" not in (it.get("url") or "")]
 
+          def ver_key(v):
+              parts = []
+              for p in str(v or "").lstrip("vV").split("."):
+                  try:
+                      parts.append(int(p))
+                  except Exception:
+                      parts.append(0)
+              return tuple(parts)
+
           def upsert(ver, platform, arch, fn, sha, mb, notes):
               if not ver or not fn:
                   return
-              for it in existing:
-                  if it.get("platform") == platform and it.get("arch") == arch:
-                      it["is_latest"] = False
               filtered = [it for it in existing if not (it.get("platform") == platform and it.get("arch") == arch and it.get("version") == ver)]
-              filtered.insert(0, {
+              filtered.append({
                   "version": ver,
                   "platform": platform,
                   "arch": arch,
@@ -308,15 +340,20 @@ jobs:
                   "size_mb": float(mb or 0),
                   "released_at": now,
                   "notes": notes,
-                  "is_latest": True,
+                  "is_latest": False,
                   "source_tag": "R2 加速镜像",
               })
-              kept, counts = [], {}
+              # 按平台/架构分组，每组按真实版本号从高到低排序，始终保证最高版本排第 1 且 is_latest=True
+              by_group = {}
               for it in filtered:
                   k = (it.get("platform"), it.get("arch"))
-                  counts[k] = counts.get(k, 0) + 1
-                  if counts[k] <= 5:
-                      kept.append(it)
+                  by_group.setdefault(k, []).append(it)
+              kept = []
+              for k in sorted(by_group.keys()):
+                  items = sorted(by_group[k], key=lambda x: ver_key(x.get("version")), reverse=True)[:5]
+                  for idx, item in enumerate(items):
+                      item["is_latest"] = (idx == 0)
+                  kept.extend(items)
               existing[:] = kept
 
           upsert(os.environ["WIN_VER"], "windows", "amd64", os.environ["WIN_FILE"], os.environ["WIN_SHA"], os.environ["WIN_MB"], "Windows x64 微软商店官方签名原版离线包（优先 R2 下载，失败自动切服务器）")
