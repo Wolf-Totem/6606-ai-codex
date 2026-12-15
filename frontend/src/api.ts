@@ -75,6 +75,7 @@ export interface AppConfig {
   skipped_update_version?: string;
   guide_dismissed: boolean;
   tour_completed: boolean;
+  tour_never_show?: boolean;
   remote_catalog_url: string;
   offline_download_url: string;
   manifest_url: string;
@@ -287,6 +288,7 @@ declare global {
           SetRoute(route: string): Promise<ActionResult>;
           SetGuideDismissed(dismissed: boolean): Promise<ActionResult>;
           SetTourCompleted(done: boolean): Promise<ActionResult>;
+          SetTourNeverShow(neverShow: boolean): Promise<ActionResult>;
           SetMinimizeOnClose(enabled: boolean): Promise<ActionResult>;
           SetAutoStart(enabled: boolean): Promise<ActionResult>;
           CheckAppUpdate(ignoreSkipped: boolean): Promise<UpdateCheckResult>;
@@ -359,6 +361,7 @@ export const api = {
   setRoute: (route: string) => backend().SetRoute(route),
   setGuideDismissed: (dismissed: boolean) => backend().SetGuideDismissed(dismissed),
   setTourCompleted: (done: boolean) => backend().SetTourCompleted(done),
+  setTourNeverShow: (neverShow: boolean) => backend().SetTourNeverShow(neverShow),
   setMinimizeOnClose: (enabled: boolean) => backend().SetMinimizeOnClose(enabled),
   setAutoStart: (enabled: boolean) => backend().SetAutoStart(enabled),
   checkAppUpdate: (ignoreSkipped: boolean) => backend().CheckAppUpdate(ignoreSkipped),

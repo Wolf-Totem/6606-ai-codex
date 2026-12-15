@@ -671,6 +671,24 @@ func (a *App) StartBrowserAuth() (*ActionResult, error) {
 		siteBase = config.SiteURL
 	}
 
+	// 点击时实时探测站点是否已上线 /codex-auth 一键回传页（避免站点刚升级上线时桌面端仍用旧缓存）
+	ready := api6606.CheckBrowserAuthReady(a.bgCtx(), siteBase)
+	a.capMu.Lock()
+	a.browserAuthReady = ready
+	a.capMu.Unlock()
+
+	if !ready {
+		profileURL := siteBase + "/profile?tab=account-settings"
+		if a.ctx != nil {
+			wailsRuntime.BrowserOpenURL(a.ctx, profileURL)
+		}
+		return &ActionResult{
+			Success:   true,
+			Message:   "已为您在浏览器打开网页个人设置！当前站点暂未上线 /codex-auth 一键回传页，请在浏览器完成登录和人机验证后，复制「用户 ID」与「系统访问令牌 (Access Token)」粘贴到下方即可免验证登录（一次保存，以后永久自动登录）。",
+			Dashboard: a.GetDashboard(),
+		}, nil
+	}
+
 	nonceBytes := make([]byte, 24)
 	if _, err := rand.Read(nonceBytes); err != nil {
 		return nil, fmt.Errorf("生成安全状态码失败: %w", err)
@@ -1088,6 +1106,26 @@ func (a *App) SetTourCompleted(done bool) (*ActionResult, error) {
 	}
 	return &ActionResult{
 		Success:   true,
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
+func (a *App) SetTourNeverShow(neverShow bool) (*ActionResult, error) {
+	cfg, _ := config.Load()
+	cfg.TourNeverShow = neverShow
+	if neverShow {
+		cfg.TourCompleted = true
+	}
+	if err := config.Save(cfg); err != nil {
+		return nil, err
+	}
+	msg := "已开启每次启动自动弹出新手引导。"
+	if neverShow {
+		msg = "已设为「不再自动显示引导弹窗」，随时可点顶部「一步步引导」或左侧「小白新手指南」再次打开。"
+	}
+	return &ActionResult{
+		Success:   true,
+		Message:   msg,
 		Dashboard: a.GetDashboard(),
 	}, nil
 }

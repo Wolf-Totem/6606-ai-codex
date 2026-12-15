@@ -395,7 +395,8 @@ type AppConfig struct {
 	AutoCheckUpdate      *bool         `json:"auto_check_update,omitempty"`      // 默认 true：启动时自动检查软件新版本并弹窗提醒
 	SkippedUpdateVersion string        `json:"skipped_update_version,omitempty"` // 用户选择“跳过此版本”时记住版本号
 	GuideDismissed       bool          `json:"guide_dismissed"`
-	TourCompleted       bool             `json:"tour_completed"`
+	TourCompleted        bool          `json:"tour_completed"`
+	TourNeverShow        bool          `json:"tour_never_show"`
 	RemoteCatalogURL    string           `json:"remote_catalog_url"`
 	OfflineDownloadURL  string           `json:"offline_download_url"`
 	ManifestURL         string           `json:"manifest_url"`

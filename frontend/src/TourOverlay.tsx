@@ -17,6 +17,7 @@ interface TourOverlayProps {
   onStepChange: (index: number) => void;
   onSwitchTab: (tab: TourStep["tab"]) => void;
   onClose: () => void;
+  onNeverShow: () => void;
   onFinish: () => void;
 }
 
@@ -39,6 +40,7 @@ export default function TourOverlay({
   onStepChange,
   onSwitchTab,
   onClose,
+  onNeverShow,
   onFinish,
 }: TourOverlayProps) {
   const [rect, setRect] = useState<RectBox | null>(null);
@@ -247,9 +249,23 @@ export default function TourOverlay({
             </div>
 
             <div className="tour-actions">
-              <button className="btn btn-sm" onClick={onClose}>
-                关闭引导
-              </button>
+              <div className="row" style={{ gap: 6 }}>
+                <button
+                  className="btn btn-sm"
+                  title="仅本次关闭，下次打开软件仍会自动弹出引导"
+                  onClick={onClose}
+                >
+                  关闭
+                </button>
+                <button
+                  className="btn btn-sm"
+                  style={{ color: "#64748b" }}
+                  title="以后打开软件不再自动弹出，随时可从左侧「小白新手指南」重新打开"
+                  onClick={onNeverShow}
+                >
+                  不再显示
+                </button>
+              </div>
               <div className="row" style={{ gap: 8 }}>
                 {!isFirst && (
                   <button className="btn btn-sm" onClick={() => onStepChange(stepIndex - 1)}>

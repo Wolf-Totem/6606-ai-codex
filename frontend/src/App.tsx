@@ -254,8 +254,8 @@ export default function App() {
         .catch(() => {});
       if (!autoTourChecked) {
         setAutoTourChecked(true);
-        // 首次打开且尚未完成引导（且启动器已配好站点域名）时，自动启动悬浮一步步引导
-        if (d.site.agent_configured && !d.config.tour_completed && !d.config.guide_dismissed) {
+        // 只要站点已就绪且用户没有点击「不再显示（永不显示）」，每次打开软件都会自动弹出悬浮引导
+        if (d.site.agent_configured && !d.config.tour_never_show) {
           setTourIndex(0);
           setTourOpen(true);
         }
@@ -359,13 +359,7 @@ export default function App() {
         title: `第 2 步：直接登录 ${brand} 账号`,
         description: dash?.logged_in
           ? `已登录账号 ${dash.config.username || ""}，分组也已自动拉取好！直接点「下一步」去选对话分组密钥。`
-          : dash?.site.turnstile_check
-          ? `直接在高亮框内操作：${
-              dash.site.browser_auth_ready
-                ? "优先点蓝色「浏览器一键授权登录」，或在下方粘贴「用户 ID + 系统访问令牌」登录"
-                : "点击「去网页获取 ID 与令牌」，复制后粘贴到下方输入框点登录（免人机验证，一次保存永久自动登录）"
-            }！`
-          : `直接在高亮框内输入你的 ${brand} 账号密码（或使用访问令牌）点登录，会自动读取你的全部分组和倍率。`,
+          : `直接在高亮框内操作：最推荐点最上面的蓝色「浏览器一键授权登录」（在真实浏览器过人机验证/两步验证后自动回传登录），也可以用下方的「系统访问令牌」或账号密码登录！`,
         tip: "登录成功后本步会自动亮起绿色「已完成」，然后点「下一步」。",
         completed: !!dash?.logged_in,
       },
@@ -760,22 +754,24 @@ export default function App() {
       notify("ok", res.message);
     });
 
-  const handleCloseTour = async () => {
+  const handleCloseTour = () => {
+    // 仅关闭本次引导弹窗，不设为「不再显示」，下次打开软件依然会自动弹出
+    setTourOpen(false);
+  };
+
+  const handleNeverShowTour = async () => {
     setTourOpen(false);
     try {
-      const res = await api.setTourCompleted(true);
+      const res = await api.setTourNeverShow(true);
       applyDashboard(res.dashboard);
+      notify("ok", res.message || "已设为不再自动显示引导弹窗，随时可从左侧「小白新手指南」重新打开。");
     } catch {}
   };
 
-  const handleFinishTour = async () => {
+  const handleFinishTour = () => {
     setTourOpen(false);
     setTab("home");
-    try {
-      const res = await api.setTourCompleted(true);
-      applyDashboard(res.dashboard);
-      notify("ok", "新手引导已完成！随时可以从左侧「小白新手指南」再次开启悬浮引导。");
-    } catch {}
+    notify("ok", "本次新手引导已走完！只要没点「不再显示」，下次打开仍会自动提示；不想再弹可随时点「不再显示」。");
   };
 
   const handleStartTour = () => {
@@ -1660,9 +1656,22 @@ export default function App() {
                   </button>
                   <button
                     className="btn btn-sm"
+                    disabled={!!busy}
+                    onClick={() =>
+                      run("正在切换每次启动自动弹窗设置...", async () => {
+                        const res = await api.setTourNeverShow(!cfg.tour_never_show);
+                        applyDashboard(res.dashboard);
+                        notify("ok", res.message);
+                      })
+                    }
+                  >
+                    {cfg.tour_never_show ? "恢复每次打开自动弹窗" : "关闭每次打开自动弹窗"}
+                  </button>
+                  <button
+                    className="btn btn-sm"
                     onClick={() => handleToggleGuideBanner(!cfg.guide_dismissed)}
                   >
-                    {cfg.guide_dismissed ? "重新在首页显示引导" : "关闭首页引导提示"}
+                    {cfg.guide_dismissed ? "重新在首页显示提示条" : "关闭首页引导提示条"}
                   </button>
                 </div>
               </div>
@@ -1833,18 +1842,45 @@ export default function App() {
                 </div>
               )}
 
-              {/* 网页端支持 /codex-auth 时，展示最省心的「浏览器一键授权登录」按钮 */}
-              {site.browser_auth_ready && (
-                <div style={{ marginBottom: 12 }}>
-                  <button
-                    className="btn btn-primary"
-                    disabled={!!busy}
-                    onClick={handleStartBrowserAuth}
-                  >
-                    <Globe size={15} /> {dash.logged_in ? "用浏览器重新授权切换账号" : "浏览器一键授权登录（推荐 · 自动过人机验证/两步验证）"}
-                  </button>
+              {/* 常驻展示最省心的「浏览器一键授权登录」入口：实时探测 /codex-auth，支持即自动回传，未支持则平滑打开网页个人设置拿令牌 */}
+              <div
+                style={{
+                  background: "#f8fafc",
+                  border: "1px solid #cbd5e1",
+                  borderRadius: 11,
+                  padding: "11px 14px",
+                  marginBottom: 12,
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 12,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontWeight: 700, fontSize: 13.5, color: "#0f172a", display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <Globe size={15} color="#2563eb" /> 浏览器一键授权登录
+                    {site.browser_auth_ready ? (
+                      <span className="badge ok">已就绪 · 自动回传</span>
+                    ) : (
+                      <span className="badge info">安全过人机验证 / 两步验证</span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12, color: "#475569", marginTop: 3 }}>
+                    {site.browser_auth_ready
+                      ? "点右侧按钮跳到电脑默认浏览器完成正常登录与人机验证，点一下「确认授权」账号就会自动传回本软件并加密记住！"
+                      : "点右侧按钮会在电脑浏览器打开安全授权页（若站点尚未部署一键回传页，会自动跳到网页个人设置方便你复制访问令牌）。"}
+                  </div>
                 </div>
-              )}
+                <button
+                  className="btn btn-primary"
+                  style={{ flexShrink: 0 }}
+                  disabled={!!busy}
+                  onClick={handleStartBrowserAuth}
+                >
+                  <Globe size={15} /> {dash.logged_in ? "用浏览器切换账号" : "浏览器一键授权登录"}
+                </button>
+              </div>
 
               <div className="seg-tabs">
                 <button
@@ -2649,6 +2685,7 @@ export default function App() {
         onStepChange={setTourIndex}
         onSwitchTab={(t) => setTab(t)}
         onClose={handleCloseTour}
+        onNeverShow={handleNeverShowTour}
         onFinish={handleFinishTour}
       />
 
