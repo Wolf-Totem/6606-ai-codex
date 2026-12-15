@@ -19,13 +19,14 @@ type SavedCookie struct {
 	Domain string `json:"domain,omitempty"`
 }
 
-// AccountCredential 保存中转站登录凭据与会话（通过 Windows DPAPI / macOS 钥匙串加密存储）。
+// AccountCredential 保存中转站登录凭据、系统访问令牌与会话（通过 Windows DPAPI / macOS 钥匙串加密存储）。
 type AccountCredential struct {
-	SiteURL  string        `json:"site_url"`
-	Username string        `json:"username"`
-	Password string        `json:"password,omitempty"`
-	UserID   int           `json:"user_id,omitempty"`
-	Cookies  []SavedCookie `json:"cookies,omitempty"`
+	SiteURL     string        `json:"site_url"`
+	Username    string        `json:"username"`
+	Password    string        `json:"password,omitempty"`
+	AccessToken string        `json:"access_token,omitempty"`
+	UserID      int           `json:"user_id,omitempty"`
+	Cookies     []SavedCookie `json:"cookies,omitempty"`
 }
 
 var ErrNotFound = errors.New("未找到已保存的密钥")
@@ -33,8 +34,9 @@ var ErrNotFound = errors.New("未找到已保存的密钥")
 func SaveAccount(cred AccountCredential) error {
 	cred.SiteURL = strings.TrimRight(strings.TrimSpace(cred.SiteURL), "/")
 	cred.Username = strings.TrimSpace(cred.Username)
-	if cred.SiteURL == "" || cred.Username == "" {
-		return errors.New("站点地址和用户名不能为空")
+	cred.AccessToken = strings.TrimSpace(cred.AccessToken)
+	if cred.SiteURL == "" || (cred.Username == "" && (cred.UserID <= 0 || cred.AccessToken == "")) {
+		return errors.New("站点地址和账号凭据不能为空")
 	}
 	raw, err := json.Marshal(cred)
 	if err != nil {
@@ -52,7 +54,7 @@ func LoadAccount() (*AccountCredential, error) {
 	if err := json.Unmarshal([]byte(raw), &cred); err != nil {
 		return nil, ErrNotFound
 	}
-	if strings.TrimSpace(cred.Username) == "" || strings.TrimSpace(cred.SiteURL) == "" {
+	if strings.TrimSpace(cred.SiteURL) == "" || (strings.TrimSpace(cred.Username) == "" && strings.TrimSpace(cred.AccessToken) == "") {
 		return nil, ErrNotFound
 	}
 	return &cred, nil

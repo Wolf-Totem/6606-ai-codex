@@ -15,7 +15,22 @@ export interface SiteView {
   logo_url: string;
   site_url: string;
   docs_url: string;
+  turnstile_check: boolean;
+  browser_auth_ready: boolean;
   routes: APIRouteOption[];
+}
+
+export interface CodexUpdateCheck {
+  installed: boolean;
+  installed_version: string;
+  latest_version: string;
+  has_update: boolean;
+  up_to_date: boolean;
+  latest_filename: string;
+  latest_url: string;
+  latest_size_mb: number;
+  updated_at: string;
+  source: string;
 }
 
 export interface RoleSlot {
@@ -260,6 +275,8 @@ declare global {
           ReloadAgentSite(): Promise<ActionResult>;
           Login6606(username: string, password: string): Promise<LoginResult>;
           Verify2FA6606(code: string): Promise<LoginResult>;
+          LoginWithAccessToken(userID: number, accessToken: string): Promise<LoginResult>;
+          StartBrowserAuth(): Promise<ActionResult>;
           TryAutoLogin(): Promise<AutoLoginResult>;
           SetRememberLogin(enabled: boolean): Promise<ActionResult>;
           Logout6606(): Promise<ActionResult>;
@@ -297,6 +314,7 @@ declare global {
           PickOfflinePackageFile(): Promise<string>;
           PickOutputDirectory(): Promise<string>;
           FetchCodexVersions(): Promise<CodexManifest>;
+          CheckCodexUpdate(): Promise<CodexUpdateCheck>;
           DownloadCodexVersion(rawURL: string, filename: string): Promise<ActionResult>;
           DownloadAndOpenCodexInstaller(): Promise<ActionResult>;
           InstallCodexViaOfficialSource(): Promise<ActionResult>;
@@ -328,6 +346,9 @@ export const api = {
   reloadAgentSite: () => backend().ReloadAgentSite(),
   login6606: (u: string, p: string) => backend().Login6606(u, p),
   verify2FA6606: (code: string) => backend().Verify2FA6606(code),
+  loginWithAccessToken: (userID: number, accessToken: string) =>
+    backend().LoginWithAccessToken(userID, accessToken),
+  startBrowserAuth: () => backend().StartBrowserAuth(),
   tryAutoLogin: () => backend().TryAutoLogin(),
   setRememberLogin: (enabled: boolean) => backend().SetRememberLogin(enabled),
   logout6606: () => backend().Logout6606(),
@@ -359,6 +380,7 @@ export const api = {
   pickOfflinePackageFile: () => backend().PickOfflinePackageFile(),
   pickOutputDirectory: () => backend().PickOutputDirectory(),
   fetchCodexVersions: () => backend().FetchCodexVersions(),
+  checkCodexUpdate: () => backend().CheckCodexUpdate(),
   downloadCodexVersion: (url: string, filename: string) => backend().DownloadCodexVersion(url, filename),
   downloadAndOpenCodexInstaller: () => backend().DownloadAndOpenCodexInstaller(),
   installCodexViaOfficialSource: () => backend().InstallCodexViaOfficialSource(),
@@ -385,6 +407,12 @@ export const api = {
   onSiteProfileUpdated: (cb: (d: DashboardState) => void) => {
     if (window.runtime?.EventsOn) {
       return window.runtime.EventsOn("site:profile-updated", cb);
+    }
+    return () => {};
+  },
+  onBrowserAuthDone: (cb: (res: AutoLoginResult) => void) => {
+    if (window.runtime?.EventsOn) {
+      return window.runtime.EventsOn("auth:browser-done", cb);
     }
     return () => {};
   },

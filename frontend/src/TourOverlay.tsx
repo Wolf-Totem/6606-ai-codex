@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Sparkles, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, CheckCircle2, Sparkles, X } from "lucide-react";
 
 export interface TourStep {
   id: string;
@@ -7,6 +7,7 @@ export interface TourStep {
   title: string;
   description: string;
   tip?: string;
+  completed?: boolean;
 }
 
 interface TourOverlayProps {
@@ -26,11 +27,6 @@ interface RectBox {
   height: number;
 }
 
-interface PopSize {
-  width: number;
-  height: number;
-}
-
 function clamp(v: number, min: number, max: number): number {
   if (max < min) return min;
   return Math.min(Math.max(v, min), max);
@@ -46,7 +42,7 @@ export default function TourOverlay({
   onFinish,
 }: TourOverlayProps) {
   const [rect, setRect] = useState<RectBox | null>(null);
-  const [popSize, setPopSize] = useState<PopSize>({ width: 370, height: 270 });
+  const [popHeight, setPopHeight] = useState<number>(210);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const step = steps[stepIndex];
 
@@ -66,12 +62,8 @@ export default function TourOverlay({
     const measurePopover = () => {
       if (cancelled || !popoverRef.current) return;
       const pr = popoverRef.current.getBoundingClientRect();
-      if (pr.width > 0 && pr.height > 0) {
-        setPopSize((prev) =>
-          Math.abs(prev.width - pr.width) > 1 || Math.abs(prev.height - pr.height) > 1
-            ? { width: Math.ceil(pr.width), height: Math.ceil(pr.height) }
-            : prev
-        );
+      if (pr.height > 0) {
+        setPopHeight((prev) => (Math.abs(prev - pr.height) > 2 ? Math.ceil(pr.height) : prev));
       }
     };
 
@@ -84,16 +76,22 @@ export default function TourOverlay({
         return;
       }
       if (doScroll) {
-        // 使用即时滚动，避免平滑滚动尚未结束时测量坐标漂移导致浮窗偏位
-        el.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
+        // 如果目标卡片比较高，优先把它滚到靠上位置，给下方或上方留出充足空间且整个操作区可见
+        const raw = el.getBoundingClientRect();
+        const blockMode: ScrollLogicalPosition = raw.height > window.innerHeight * 0.45 ? "start" : "center";
+        el.scrollIntoView({ behavior: "auto", block: blockMode, inline: "nearest" });
       }
       const r = el.getBoundingClientRect();
       const pad = 6;
+      const top = clamp(r.top - pad, 6, window.innerHeight - 16);
+      const left = clamp(r.left - pad, 6, window.innerWidth - 16);
+      const bottom = clamp(r.bottom + pad, top + 24, window.innerHeight - 6);
+      const right = clamp(r.right + pad, left + 24, window.innerWidth - 6);
       setRect({
-        top: Math.max(6, r.top - pad),
-        left: Math.max(6, r.left - pad),
-        width: Math.min(window.innerWidth - 12, r.width + pad * 2),
-        height: Math.min(window.innerHeight - 12, r.height + pad * 2),
+        top,
+        left,
+        width: Math.max(24, right - left),
+        height: Math.max(24, bottom - top),
       });
       measurePopover();
     };
@@ -101,8 +99,8 @@ export default function TourOverlay({
     const onViewportChange = () => measureTarget(false);
 
     const raf = window.requestAnimationFrame(() => measureTarget(true));
-    const t1 = window.setTimeout(() => measureTarget(true), 80);
-    const t2 = window.setTimeout(() => measureTarget(false), 220);
+    const t1 = window.setTimeout(() => measureTarget(true), 90);
+    const t2 = window.setTimeout(() => measureTarget(false), 240);
     window.addEventListener("resize", onViewportChange);
     window.addEventListener("scroll", onViewportChange, true);
 
@@ -114,138 +112,164 @@ export default function TourOverlay({
       window.removeEventListener("resize", onViewportChange);
       window.removeEventListener("scroll", onViewportChange, true);
     };
-  }, [active, stepIndex, step]);
+  }, [active, stepIndex, step?.id, step?.tab, step?.completed]);
 
   if (!active || !step) return null;
 
   const isFirst = stepIndex === 0;
   const isLast = stepIndex === steps.length - 1;
 
-  // 按弹窗真实渲染尺寸计算四向候选位置，确保绝不覆盖高亮目标按钮
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const popWidth = Math.min(370, vw - 32);
-  const popHeight = popSize.height;
-  const gap = 16;
-  const edgePad = 16;
+  const gap = 14;
+  const edgePad = 14;
 
+  // 当高亮卡片很高、上下可用空间不足一张常规竖向卡片时，自动切为宽条底部/顶部悬浮指引栏：
+  // 绝不压扁、绝不出滚动条、按钮永远 100% 完整可见，且不挡住高亮操作区！
+  let compactDock = false;
+  let popWidth = Math.min(410, vw - edgePad * 2);
   let popTop = clamp(vh / 2 - popHeight / 2, edgePad, vh - popHeight - edgePad);
   let popLeft = clamp(vw / 2 - popWidth / 2, edgePad, vw - popWidth - edgePad);
-  let maxHeight: number | undefined = undefined;
 
   if (rect) {
     const spaceBelow = vh - (rect.top + rect.height) - edgePad;
     const spaceAbove = rect.top - edgePad;
-    const spaceRight = vw - (rect.left + rect.width) - edgePad;
-    const spaceLeft = rect.left - edgePad;
-
     const alignedLeft = clamp(rect.left, edgePad, vw - popWidth - edgePad);
-    const alignedTop = clamp(rect.top, edgePad, vh - popHeight - edgePad);
+    const comfortableCardH = Math.max(popHeight, 215);
 
-    if (spaceBelow >= popHeight + gap) {
-      // 放在目标正下方
+    if (spaceBelow >= comfortableCardH + gap) {
       popTop = rect.top + rect.height + gap;
       popLeft = alignedLeft;
-    } else if (spaceAbove >= popHeight + gap) {
-      // 放在目标正上方（严格按真实高度减去 gap，绝不压到下方按钮）
+    } else if (spaceAbove >= comfortableCardH + gap) {
       popTop = rect.top - popHeight - gap;
       popLeft = alignedLeft;
-    } else if (spaceRight >= popWidth + gap) {
-      // 放在目标右侧
-      popTop = alignedTop;
-      popLeft = rect.left + rect.width + gap;
-    } else if (spaceLeft >= popWidth + gap) {
-      // 放在目标左侧
-      popTop = alignedTop;
-      popLeft = rect.left - popWidth - gap;
     } else {
-      // 窗口极小导致四周都不够整张弹窗时，挑剩余空间最大的一侧并限制弹窗高度，依然零遮挡目标
-      if (spaceAbove >= spaceBelow && spaceAbove >= 140) {
-        maxHeight = Math.max(140, spaceAbove - gap);
-        popTop = edgePad;
-        popLeft = alignedLeft;
-      } else if (spaceBelow >= 140) {
-        maxHeight = Math.max(140, spaceBelow - gap);
-        popTop = rect.top + rect.height + gap;
-        popLeft = alignedLeft;
-      } else if (spaceRight >= spaceLeft) {
-        popTop = edgePad;
-        popLeft = Math.min(rect.left + rect.width + gap, vw - popWidth - edgePad);
+      // 切换为宽屏横条悬浮引导栏（高约 115px），放在最宽敞的一侧（下优先，其次上）
+      compactDock = true;
+      popWidth = Math.min(820, vw - edgePad * 2);
+      popLeft = clamp(vw / 2 - popWidth / 2, edgePad, vw - popWidth - edgePad);
+      const estBarH = Math.min(popHeight, 145);
+      if (spaceBelow >= spaceAbove) {
+        popTop = clamp(vh - estBarH - edgePad, edgePad, vh - 96 - edgePad);
       } else {
         popTop = edgePad;
-        popLeft = edgePad;
       }
     }
   }
 
   return (
-    <div className="tour-root" role="dialog" aria-modal="true">
-      {!rect && <div className="tour-backdrop-full" />}
-
-      {rect && (
-        <div
-          className="tour-spotlight"
-          style={{
-            top: rect.top,
-            left: rect.left,
-            width: rect.width,
-            height: rect.height,
-          }}
-        />
+    <div className="tour-root" role="dialog" aria-modal="false">
+      {!rect ? (
+        <div className="tour-backdrop-full" />
+      ) : (
+        <>
+          {/* 四边镂空遮罩：高亮框内部 100% 可点击、输入、选分组与保存，边走指引边配完 */}
+          <div className="tour-mask-strip" style={{ top: 0, left: 0, width: "100vw", height: Math.max(0, rect.top) }} />
+          <div
+            className="tour-mask-strip"
+            style={{
+              top: rect.top + rect.height,
+              left: 0,
+              width: "100vw",
+              height: Math.max(0, vh - (rect.top + rect.height)),
+            }}
+          />
+          <div
+            className="tour-mask-strip"
+            style={{ top: rect.top, left: 0, width: Math.max(0, rect.left), height: rect.height }}
+          />
+          <div
+            className="tour-mask-strip"
+            style={{
+              top: rect.top,
+              left: rect.left + rect.width,
+              width: Math.max(0, vw - (rect.left + rect.width)),
+              height: rect.height,
+            }}
+          />
+          <div
+            className="tour-spotlight"
+            style={{
+              top: rect.top,
+              left: rect.left,
+              width: rect.width,
+              height: rect.height,
+            }}
+          />
+        </>
       )}
 
       <div
         ref={popoverRef}
-        className="tour-popover"
+        className={`tour-popover ${compactDock ? "tour-popover-dock" : ""}`}
         style={{
           top: popTop,
           left: popLeft,
           width: popWidth,
-          maxHeight,
-          overflowY: maxHeight ? "auto" : undefined,
         }}
       >
         <div className="tour-head">
-          <span className="tour-step-pill">
-            <Sparkles size={12} /> 第 {stepIndex + 1} / {steps.length} 步
-          </span>
+          <div className="row" style={{ gap: 6 }}>
+            <span className="tour-step-pill">
+              <Sparkles size={12} /> 第 {stepIndex + 1} / {steps.length} 步
+            </span>
+            {step.completed ? (
+              <span className="tour-done-pill">
+                <CheckCircle2 size={12} /> 本步已完成，可点下一步
+              </span>
+            ) : (
+              <span className="tour-interact-pill">亮框内可直接操作设置</span>
+            )}
+          </div>
           <button className="tour-close" title="关闭引导" onClick={onClose}>
             <X size={15} />
           </button>
         </div>
 
-        <div className="tour-title">{step.title}</div>
-        <div className="tour-desc">{step.description}</div>
-        {step.tip && <div className="tour-tip">💡 {step.tip}</div>}
+        <div className={compactDock ? "tour-dock-body" : ""}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div className="tour-title">{step.title}</div>
+            <div className="tour-desc">{step.description}</div>
+            {step.tip && <div className="tour-tip">💡 {step.tip}</div>}
+          </div>
 
-        <div className="tour-dots">
-          {steps.map((s, idx) => (
-            <span
-              key={s.id}
-              className={`tour-dot ${idx === stepIndex ? "active" : idx < stepIndex ? "done" : ""}`}
-            />
-          ))}
-        </div>
+          <div className={compactDock ? "tour-dock-footer" : ""}>
+            <div className="tour-dots">
+              {steps.map((s, idx) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  title={`跳到第 ${idx + 1} 步：${s.title}`}
+                  onClick={() => onStepChange(idx)}
+                  className={`tour-dot ${idx === stepIndex ? "active" : s.completed || idx < stepIndex ? "done" : ""}`}
+                />
+              ))}
+            </div>
 
-        <div className="tour-actions">
-          <button className="btn btn-sm" onClick={onClose}>
-            关闭引导
-          </button>
-          <div className="row" style={{ gap: 8 }}>
-            {!isFirst && (
-              <button className="btn btn-sm" onClick={() => onStepChange(stepIndex - 1)}>
-                <ArrowLeft size={13} /> 上一步
+            <div className="tour-actions">
+              <button className="btn btn-sm" onClick={onClose}>
+                关闭引导
               </button>
-            )}
-            {!isLast ? (
-              <button className="btn btn-sm btn-primary" onClick={() => onStepChange(stepIndex + 1)}>
-                下一步 <ArrowRight size={13} />
-              </button>
-            ) : (
-              <button className="btn btn-sm btn-success" onClick={onFinish}>
-                完成引导 ✓
-              </button>
-            )}
+              <div className="row" style={{ gap: 8 }}>
+                {!isFirst && (
+                  <button className="btn btn-sm" onClick={() => onStepChange(stepIndex - 1)}>
+                    <ArrowLeft size={13} /> 上一步
+                  </button>
+                )}
+                {!isLast ? (
+                  <button
+                    className={`btn btn-sm ${step.completed ? "btn-success" : "btn-primary"}`}
+                    onClick={() => onStepChange(stepIndex + 1)}
+                  >
+                    下一步 <ArrowRight size={13} />
+                  </button>
+                ) : (
+                  <button className="btn btn-sm btn-success" onClick={onFinish}>
+                    完成引导 ✓
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       </div>

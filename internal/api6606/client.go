@@ -31,12 +31,14 @@ type UserInfo struct {
 }
 
 type SiteStatusInfo struct {
-	SystemName    string                  `json:"system_name"`
-	Logo          string                  `json:"logo"`
-	ServerAddress string                  `json:"server_address"`
-	DocsLink      string                  `json:"docs_link"`
-	IsAgentSite   bool                    `json:"is_agent_site"`
-	Routes        []config.APIRouteOption `json:"routes"`
+	SystemName       string                  `json:"system_name"`
+	Logo             string                  `json:"logo"`
+	ServerAddress    string                  `json:"server_address"`
+	DocsLink         string                  `json:"docs_link"`
+	IsAgentSite      bool                    `json:"is_agent_site"`
+	TurnstileCheck   bool                    `json:"turnstile_check"`
+	TurnstileSiteKey string                  `json:"turnstile_site_key"`
+	Routes           []config.APIRouteOption `json:"routes"`
 }
 
 type LoginResult struct {
@@ -66,9 +68,10 @@ type TokenRecord struct {
 }
 
 type Client struct {
-	SiteURL string
-	HTTP    *http.Client
-	User    *UserInfo
+	SiteURL     string
+	HTTP        *http.Client
+	User        *UserInfo
+	AccessToken string
 }
 
 func NewClient() *Client {
@@ -118,12 +121,14 @@ func FetchSiteStatus(ctx context.Context, siteURL string) (*SiteStatusInfo, erro
 		Success bool   `json:"success"`
 		Message string `json:"message"`
 		Data    struct {
-			SystemName    string `json:"system_name"`
-			Logo          string `json:"logo"`
-			ServerAddress string `json:"server_address"`
-			DocsLink      string `json:"docs_link"`
-			IsAgentSite   bool   `json:"is_agent_site"`
-			APIInfo       []struct {
+			SystemName       string `json:"system_name"`
+			Logo             string `json:"logo"`
+			ServerAddress    string `json:"server_address"`
+			DocsLink         string `json:"docs_link"`
+			IsAgentSite      bool   `json:"is_agent_site"`
+			TurnstileCheck   bool   `json:"turnstile_check"`
+			TurnstileSiteKey string `json:"turnstile_site_key"`
+			APIInfo          []struct {
 				ID          int    `json:"id"`
 				Route       string `json:"route"`
 				URL         string `json:"url"`
@@ -142,11 +147,13 @@ func FetchSiteStatus(ctx context.Context, siteURL string) (*SiteStatusInfo, erro
 	}
 
 	info := &SiteStatusInfo{
-		SystemName:    strings.TrimSpace(parsed.Data.SystemName),
-		Logo:          strings.TrimSpace(parsed.Data.Logo),
-		ServerAddress: strings.TrimRight(strings.TrimSpace(parsed.Data.ServerAddress), "/"),
-		DocsLink:      strings.TrimSpace(parsed.Data.DocsLink),
-		IsAgentSite:   parsed.Data.IsAgentSite,
+		SystemName:       strings.TrimSpace(parsed.Data.SystemName),
+		Logo:             strings.TrimSpace(parsed.Data.Logo),
+		ServerAddress:    strings.TrimRight(strings.TrimSpace(parsed.Data.ServerAddress), "/"),
+		DocsLink:         strings.TrimSpace(parsed.Data.DocsLink),
+		IsAgentSite:      parsed.Data.IsAgentSite,
+		TurnstileCheck:   parsed.Data.TurnstileCheck,
+		TurnstileSiteKey: strings.TrimSpace(parsed.Data.TurnstileSiteKey),
 	}
 	// Logo 若为相对路径，自动补齐站点域名
 	if strings.HasPrefix(info.Logo, "/") {
@@ -210,6 +217,9 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, reqBody any
 	}
 	if c.User != nil && c.User.ID > 0 {
 		req.Header.Set("New-Api-User", strconv.Itoa(c.User.ID))
+	}
+	if strings.TrimSpace(c.AccessToken) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(c.AccessToken))
 	}
 	for k, v := range extraHeaders {
 		req.Header.Set(k, v)
@@ -392,6 +402,61 @@ func (c *Client) GetSelf(ctx context.Context) (*UserInfo, error) {
 	}
 	c.User = &resp.Data
 	return &resp.Data, nil
+}
+
+// LoginWithAccessToken 使用中转站个人中心「系统访问令牌 (Access Token)」与用户 ID 完成正规认证（天然兼容已开 Turnstile 人机验证与两步验证的站点）。
+func (c *Client) LoginWithAccessToken(ctx context.Context, userID int, accessToken string) (*UserInfo, error) {
+	if userID <= 0 {
+		return nil, errors.New("请填写正确的用户 ID（数字，可在站点「钱包/个人中心」页面查看）")
+	}
+	tok := strings.TrimSpace(accessToken)
+	tok = strings.TrimSpace(strings.TrimPrefix(tok, "Bearer "))
+	tok = strings.TrimSpace(strings.TrimPrefix(tok, "bearer "))
+	if len(tok) < 8 || strings.ContainsAny(tok, " \t\r\n") {
+		return nil, errors.New("系统访问令牌格式不正确，请在站点「个人中心 → 安全设置 / 系统访问令牌」复制完整令牌")
+	}
+	prevUser := c.User
+	prevToken := c.AccessToken
+	c.User = &UserInfo{ID: userID}
+	c.AccessToken = tok
+	u, err := c.GetSelf(ctx)
+	if err != nil {
+		c.User = prevUser
+		c.AccessToken = prevToken
+		return nil, errors.New("访问令牌或用户 ID 校验未通过，请确认两者均来自当前站点且令牌未被重置")
+	}
+	return u, nil
+}
+
+// CheckBrowserAuthReady 检测目标站点是否已上线桌面端网页一键授权页（/api/codex-client/auth-ready）。
+func CheckBrowserAuthReady(ctx context.Context, siteURL string) bool {
+	base := strings.TrimRight(strings.TrimSpace(siteURL), "/")
+	if base == "" {
+		return false
+	}
+	tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tctx, http.MethodGet, base+"/api/codex-client/auth-ready", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", "CodexManager/1.0")
+	req.Header.Set("Accept", "application/json")
+	resp, err := (&http.Client{Timeout: 4 * time.Second}).Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var parsed struct {
+		Supported bool `json:"supported"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&parsed); err != nil {
+		return false
+	}
+	return parsed.Supported
 }
 
 // FindLatestActiveToken 查找账号内此前已创建的同名启用令牌，用于新设备或重新登录后自动找回分组密钥。

@@ -35,6 +35,7 @@ import {
   Announcement,
   api,
   CodexManifest,
+  CodexUpdateCheck,
   DashboardState,
   DownloadProgress,
   GroupItem,
@@ -51,6 +52,28 @@ type RoleKey = "chat" | "image" | "video";
 
 function stripScheme(raw: string): string {
   return raw.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+}
+
+function parseVersionNums(raw?: string): number[] {
+  const s = (raw || "").trim().replace(/^[vV]/, "").split("-")[0];
+  if (!s) return [];
+  return s.split(".").map((part) => {
+    const m = part.match(/^\d+/);
+    return m ? parseInt(m[0], 10) : 0;
+  });
+}
+
+function compareVersionNums(a?: string, b?: string): number {
+  const pa = parseVersionNums(a);
+  const pb = parseVersionNums(b);
+  const n = Math.max(pa.length, pb.length);
+  for (let i = 0; i < n; i++) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va > vb) return 1;
+    if (va < vb) return -1;
+  }
+  return 0;
 }
 
 export default function App() {
@@ -90,6 +113,10 @@ export default function App() {
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [autoCheckedOnce, setAutoCheckedOnce] = useState(false);
 
+  // 官方 Codex 客户端版本对比与更新检测
+  const [codexUpdate, setCodexUpdate] = useState<CodexUpdateCheck | null>(null);
+  const [checkingCodexUpdate, setCheckingCodexUpdate] = useState(false);
+
   // 顶部流动醒目公告（主站单独一条，所有代理站启动器统一一条）
   const [announcement, setAnnouncement] = useState<Announcement | null>(null);
   const [noticeDismissed, setNoticeDismissed] = useState(false);
@@ -103,12 +130,17 @@ export default function App() {
   // Codex 启动器首次未配置 site.json 时的域名输入
   const [siteDomainInput, setSiteDomainInput] = useState("");
 
-  // 登录与分组状态
+  // 登录与分组状态（支持浏览器一键授权、系统访问令牌免 Turnstile 登录、账号密码登录）
+  const [loginMethod, setLoginMethod] = useState<"token" | "password">("password");
+  const [loginMethodPicked, setLoginMethodPicked] = useState(false);
+  const [accessUserID, setAccessUserID] = useState("");
+  const [accessTokenInput, setAccessTokenInput] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [need2FA, setNeed2FA] = useState(false);
   const [twoFACode, setTwoFACode] = useState("");
   const [groups, setGroups] = useState<GroupItem[]>([]);
+  const [mediaSaved, setMediaSaved] = useState(false);
 
   // 三个密钥槽位的输入状态
   const [roleTab, setRoleTab] = useState<Record<RoleKey, "auto" | "manual">>({
@@ -196,6 +228,10 @@ export default function App() {
     setDash(d);
     setLogoBroken(false);
     if (d.config.username && !username) setUsername(d.config.username);
+    if (d.config.user_id && !accessUserID) setAccessUserID(String(d.config.user_id));
+    if (d.site.turnstile_check && !loginMethodPicked) {
+      setLoginMethod("token");
+    }
     if (d.codex.offline_package_path && !offlinePath) setOfflinePath(d.codex.offline_package_path);
     setMediaForm({ ...d.config.media });
     setDefaultChatModel(d.config.default_chat_model || "");
@@ -212,6 +248,10 @@ export default function App() {
     try {
       const d = await api.getDashboard();
       applyDashboard(d);
+      api
+        .checkCodexUpdate()
+        .then((cu) => setCodexUpdate(cu))
+        .catch(() => {});
       if (!autoTourChecked) {
         setAutoTourChecked(true);
         // 首次打开且尚未完成引导（且启动器已配好站点域名）时，自动启动悬浮一步步引导
@@ -258,10 +298,20 @@ export default function App() {
     const offProfile = api.onSiteProfileUpdated((d) => {
       if (d) applyDashboard(d);
     });
+    const offBrowserAuth = api.onBrowserAuthDone((res) => {
+      if (res.dashboard) applyDashboard(res.dashboard);
+      if (res.logged_in && res.groups && res.groups.length > 0) {
+        applyGroupsAndAutoPick(res.groups, res.dashboard?.config);
+      }
+      if (res.message) {
+        notify(res.logged_in ? "ok" : "err", res.message);
+      }
+    });
     return () => {
       if (typeof offDl === "function") offDl();
       if (typeof offUpd === "function") offUpd();
       if (typeof offProfile === "function") offProfile();
+      if (typeof offBrowserAuth === "function") offBrowserAuth();
     };
   }, []);
 
@@ -273,16 +323,14 @@ export default function App() {
     const timer = window.setTimeout(async () => {
       try {
         const res = await api.checkAppUpdate(false);
-        if (res.has_update) {
-          setUpdateInfo(res);
-          if (!res.skipped) {
-            setUpdateModalOpen(true);
-          }
+        setUpdateInfo(res);
+        if (res.has_update && !res.skipped) {
+          setUpdateModalOpen(true);
         }
       } catch {
         // 静默忽略启动期临时网络波动，不打扰使用
       }
-    }, 1800);
+    }, 1500);
     return () => window.clearTimeout(timer);
   }, [dash, autoCheckedOnce]);
 
@@ -294,50 +342,92 @@ export default function App() {
       {
         id: "tour-codex",
         tab: "home",
-        title: "第 1 步：检查官方原版 Codex 状态",
-        description:
-          "这里显示你的电脑是否已装好官方原版 Codex。如果还没装、想下载其他版本、关闭或卸载旧版 Codex，去左侧「线路与模型设置」里的「Codex 客户端管理」就能一键操作。",
-        tip: "安装完成后点右上角「刷新状态」，装好后会自动跟随官方更新。",
+        title: "第 1 步：检查或安装官方原版 Codex",
+        description: dash?.codex.installed
+          ? `检测到你已安装官方原版 Codex v${dash.codex.version}！${
+              codexUpdate?.has_update
+                ? `云端已有新版 v${codexUpdate.latest_version}，可以直接点框内「一键更新 Codex」，或直接点下一步继续配置。`
+                : "本步已自动就绪，直接点「下一步」继续登录账号！"
+            }`
+          : "高亮区可以直接操作！请先点框里的「立即下载安装 Codex」，等下载完成点一下「安装」，装好后直接点「下一步」。",
+        tip: "支持直接点击高亮框里的所有按钮；后续官方发新版时，首页顶部会醒目提示更新。",
+        completed: !!dash?.codex.installed,
       },
       {
         id: "tour-login",
         tab: "keys",
-        title: `第 2 步：登录 ${brand} 账号自动拉取分组`,
-        description: `在这里输入你的 ${brand} 账号和密码点登录，程序会自动读取你账号下所有可用分组和倍率，不用自己去网页翻来翻去。`,
-        tip: "还没账号？点左下角中转站快捷入口里的「官网」就能直接打开注册和充值。",
+        title: `第 2 步：直接登录 ${brand} 账号`,
+        description: dash?.logged_in
+          ? `已登录账号 ${dash.config.username || ""}，分组也已自动拉取好！直接点「下一步」去选对话分组密钥。`
+          : dash?.site.turnstile_check
+          ? `直接在高亮框内操作：${
+              dash.site.browser_auth_ready
+                ? "优先点蓝色「浏览器一键授权登录」，或在下方粘贴「用户 ID + 系统访问令牌」登录"
+                : "点击「去网页获取 ID 与令牌」，复制后粘贴到下方输入框点登录（免人机验证，一次保存永久自动登录）"
+            }！`
+          : `直接在高亮框内输入你的 ${brand} 账号密码（或使用访问令牌）点登录，会自动读取你的全部分组和倍率。`,
+        tip: "登录成功后本步会自动亮起绿色「已完成」，然后点「下一步」。",
+        completed: !!dash?.logged_in,
       },
       {
         id: "tour-chat-key",
         tab: "keys",
-        title: "第 3 步：一键创建 0.4X 对话密钥（必填）",
-        description:
-          "登录成功后，这里会自动选中推荐的 0.4X 对话分组，点「一键获取/创建并保存」即可自动复用或创建密钥（也可以切到「手动粘贴密钥」）。往下滑还能顺手绑生图和视频分组密钥。",
+        title: "第 3 步：直接选 0.4X 对话分组并一键创建密钥（必填）",
+        description: dash?.config.chat.configured
+          ? `已绑定对话分组「${dash.config.chat.group_name}」（${dash.config.chat.model_count} 个模型）！如需画图/做视频可往下滑顺手绑生图和视频密钥，或直接点「下一步」。`
+          : "直接操作高亮框：在下拉框里确认推荐的 0.4X 对话分组，点右侧蓝色「一键获取/创建并保存」（也可切到「手动粘贴密钥」粘贴 sk-...）。",
+        tip: "点完保存后，高亮框变成绿色「已保存」就说明完成了，直接点「下一步」！",
+        completed: !!dash?.config.chat.configured,
       },
       {
         id: "tour-media",
         tab: "media",
-        title: "第 4 步：设置 Codex 聊天画图与做视频习惯",
+        title: "第 4 步：直接选好聊天画图习惯并保存（可选）",
         description:
-          "配好生图/视频密钥后，在这里选「每次先问我用哪个模型」还是「直接用默认模型」。以后在 Codex 聊天框里打字说画图或做视频，它会自动调用并保存到你选的文件夹。",
+          "直接点击高亮框内的卡片选择「每次出图前先问我用哪个模型（推荐）」或「直接用默认模型」，选完点框内右下角「保存生图/视频偏好」即可，不想改也可以直接点「下一步」。",
+        tip: "本步为选配项，默认已经是推荐设置；点完保存或直接点「下一步」即可进入启用！",
+        completed: mediaSaved || !!dash?.config.image.configured || !!dash?.config.video.configured,
       },
       {
         id: "tour-apply",
         tab: "home",
-        title: "第 5 步：点「一键应用配置并启用」",
-        description:
-          "回到首页点这个蓝色大按钮，程序会自动按你的对话密钥拉取最新模型、写入配置并把内置生图/生视频技能包和插件一并装好（首次会弹一次系统管理员确认，点「是」即可）。",
-        tip: "应用前如果 Codex 正在运行，先去左侧「线路与模型设置」点一下「关闭 Codex」；想单独更新技能包也可以直接点旁边紫蓝色的「安装生图/视频技能包」。",
+        title: "第 5 步：直接点「一键应用配置并启用」",
+        description: dash?.setup_ready
+          ? "专线配置和生图/生视频技能包均已就绪！直接点「下一步」去启动 Codex 吧。"
+          : "直接点击高亮框里的蓝色「一键应用配置并启用」按钮：程序会自动同步最新模型、写入配置并装好生图/生视频技能包（首次会弹一次系统确认，点「是」即可）。",
+        tip: "点击按钮即可直接执行，等顶部变绿成功提示后再点「下一步」。",
+        completed: !!dash?.setup_ready,
       },
       {
         id: "tour-launch-shortcuts",
         tab: "home",
-        title: "第 6 步：启动 / 重启 Codex，开始使用！",
+        title: "第 6 步：直接点「启动 / 重启 Codex」，大功告成！",
         description: isMacOS
-          ? "配置生效后，直接点「启动 Codex」或「重启 Codex」就能打开用了！左下角还随时放着中转站官网、文档和线路一键复制快捷键；关闭窗口会默认隐藏到后台保持待命，点击程序坞（Dock）图标即可随时恢复。"
-          : "配置生效后，直接点「启动 Codex」或「重启 Codex」就能打开用了！左下角还随时放着中转站官网、文档和线路一键复制快捷键；点右上角关闭会自动收起到桌面右下角系统托盘待命。",
+          ? "现在直接点高亮框里的「启动 Codex」或「重启 Codex」就能立刻开用了！平时关闭管家窗口会默认隐藏在后台（点 Dock 图标可随时唤回）。"
+          : "现在直接点高亮框里的「启动 Codex」或「重启 Codex」就能立刻开用了！平时点右上角关闭会收起到桌面右下角系统托盘待命。",
+        completed: !!dash?.codex.running,
       },
     ],
-    [brand, isMacOS]
+    [
+      brand,
+      isMacOS,
+      dash?.codex.installed,
+      dash?.codex.version,
+      dash?.codex.running,
+      dash?.logged_in,
+      dash?.config.username,
+      dash?.config.chat.configured,
+      dash?.config.chat.group_name,
+      dash?.config.chat.model_count,
+      dash?.config.image.configured,
+      dash?.config.video.configured,
+      dash?.setup_ready,
+      dash?.site.turnstile_check,
+      dash?.site.browser_auth_ready,
+      codexUpdate?.has_update,
+      codexUpdate?.latest_version,
+      mediaSaved,
+    ]
   );
 
   const run = async (label: string, fn: () => Promise<void>) => {
@@ -407,12 +497,48 @@ export default function App() {
       } else if (res.has_update) {
         setUpdateModalOpen(true);
       } else {
-        notify("ok", `当前已是最新版本 v${res.current_version}，无需更新！`);
+        notify("ok", `当前桌面软件已是最新版本 v${res.current_version}，无需更新！`);
       }
     } catch (e: any) {
       notify("err", String(e?.message || e));
     } finally {
       setCheckingUpdate(false);
+    }
+  };
+
+  const handleCheckCodexUpdate = async () => {
+    setCheckingCodexUpdate(true);
+    try {
+      const res = await api.checkCodexUpdate();
+      setCodexUpdate(res);
+      if (!res.installed) {
+        notify("warn", "尚未检测到官方 Codex，请点「打开版本中心」下载最新版。");
+        openVersionCenter();
+      } else if (res.has_update) {
+        notify(
+          "ok",
+          `检测到官方 Codex 新版本 v${res.latest_version}（本机当前 v${res.installed_version}），点击首页蓝色横幅即可一键更新！`
+        );
+      } else if (res.up_to_date) {
+        notify(
+          "ok",
+          `你的官方 Codex 已是最新版本（本机 v${res.installed_version}，云端同步最新 v${res.latest_version}），无需重复下载！`
+        );
+      } else {
+        notify("ok", `本机已安装官方 Codex v${res.installed_version}。`);
+      }
+    } catch (e: any) {
+      notify("err", String(e?.message || e));
+    } finally {
+      setCheckingCodexUpdate(false);
+    }
+  };
+
+  const handleDownloadLatestCodex = () => {
+    if (codexUpdate?.latest_url && codexUpdate?.latest_filename) {
+      handleDownloadVersion(codexUpdate.latest_url, codexUpdate.latest_filename);
+    } else {
+      openVersionCenter();
     }
   };
 
@@ -470,14 +596,56 @@ export default function App() {
 
   const handleLogin = () =>
     run("正在登录账号...", async () => {
-      const res = await api.login6606(username, password);
-      if (res.need_2fa) {
-        setNeed2FA(true);
-        notify("warn", "账号已开启两步验证，请输入 6 位动态验证码完成登录。");
-        return;
+      try {
+        const res = await api.login6606(username, password);
+        if (res.need_2fa) {
+          setNeed2FA(true);
+          notify("warn", "账号已开启两步验证，请输入 6 位动态验证码完成登录。");
+          return;
+        }
+        setNeed2FA(false);
+        setPassword("");
+        const latestDash = await api.getDashboard();
+        applyDashboard(latestDash);
+        await loadGroupsAndAutoPick(latestDash.config);
+        const adminTag =
+          res.user.role >= 100 || (latestDash.site.edition === "agent" && res.user.is_agent)
+            ? "（已识别管理员权限，已解锁高级管理面板）"
+            : "";
+        const rememberTag =
+          latestDash.config.remember_login !== false ? " 已系统加密记住登录态，下次打开自动登录。" : "";
+        notify("ok", `登录成功！欢迎 ${res.user.username}，已自动拉取你的全部可用分组。${adminTag}${rememberTag}`);
+      } catch (e: any) {
+        const msg = String(e?.message || e);
+        if (/turnstile|人机|验证/i.test(msg)) {
+          setLoginMethod("token");
+          setLoginMethodPicked(true);
+          throw new Error(
+            "该站点开启了 Cloudflare 人机验证，无法直接用账号密码登录。已自动为你切到「系统访问令牌」免验证登录（也可点上方「浏览器一键授权」），一次填入自动加密记住！"
+          );
+        }
+        throw e;
       }
-      setNeed2FA(false);
-      setPassword("");
+    });
+
+  const handleStartBrowserAuth = () =>
+    run("正在打开系统浏览器进行安全授权...", async () => {
+      const res = await api.startBrowserAuth();
+      applyDashboard(res.dashboard);
+      notify("ok", res.message);
+    });
+
+  const handleLoginWithAccessToken = () =>
+    run("正在验证系统访问令牌并拉取分组...", async () => {
+      const uid = parseInt(accessUserID.trim(), 10);
+      if (!uid || uid <= 0) {
+        throw new Error("请填写正确的数字「用户 ID」（在网页个人设置里可以看到，例如 12）");
+      }
+      if (!accessTokenInput.trim()) {
+        throw new Error("请粘贴「系统访问令牌 (Access Token)」");
+      }
+      const res = await api.loginWithAccessToken(uid, accessTokenInput.trim());
+      setAccessTokenInput("");
       const latestDash = await api.getDashboard();
       applyDashboard(latestDash);
       await loadGroupsAndAutoPick(latestDash.config);
@@ -486,8 +654,8 @@ export default function App() {
           ? "（已识别管理员权限，已解锁高级管理面板）"
           : "";
       const rememberTag =
-        latestDash.config.remember_login !== false ? " 已系统加密记住登录态，下次打开自动登录。" : "";
-      notify("ok", `登录成功！欢迎 ${res.user.username}，已自动拉取你的全部可用分组。${adminTag}${rememberTag}`);
+        latestDash.config.remember_login !== false ? " 已系统加密记住，下次打开直接自动登录。" : "";
+      notify("ok", `令牌登录成功！欢迎 ${res.user.username}，已自动拉取全部分组。${adminTag}${rememberTag}`);
     });
 
   const handleVerify2FA = () =>
@@ -1186,6 +1354,106 @@ export default function App() {
         {/* ==================== 首页：一键配置与启动 ==================== */}
         {tab === "home" && (
           <>
+            {/* 醒目双版本更新提示横幅：桌面软件更新 + 官方 Codex 更新 */}
+            {updateInfo?.has_update && (
+              <div className="home-update-banner">
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 800, fontSize: 14.5, display: "flex", alignItems: "center", gap: 6 }}>
+                    <Sparkles size={16} /> 发现桌面软件新版本 v{updateInfo.latest_version}（当前 v{dash.app_version}）
+                  </div>
+                  <div style={{ fontSize: 12.5, marginTop: 3 }}>
+                    支持 R2 加速原地自动替换升级，你的所有加密密钥与站点配置全部完整保留！
+                  </div>
+                </div>
+                <div className="row" style={{ flexShrink: 0, gap: 8 }}>
+                  <button className="btn btn-sm" onClick={() => setUpdateModalOpen(true)}>
+                    查看详情
+                  </button>
+                  <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={handleDownloadAndInstallUpdate}>
+                    <Download size={13} /> 立即一键更新
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {codexUpdate?.has_update && (
+              <div className="home-update-banner codex">
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 800, fontSize: 14.5, display: "flex", alignItems: "center", gap: 6 }}>
+                    <Package size={16} /> 官方原版 Codex 有新版本可升级：v{codexUpdate.installed_version || "未安装"} → v{codexUpdate.latest_version}
+                  </div>
+                  <div style={{ fontSize: 12.5, marginTop: 3 }}>
+                    已从微软商店 / OpenAI 官方同步好最新原版离线包（{codexUpdate.latest_size_mb > 0 ? `${codexUpdate.latest_size_mb.toFixed(0)} MB · ` : ""}优先 R2 极速直连），下完自动弹出安装！
+                  </div>
+                </div>
+                <div className="row" style={{ flexShrink: 0, gap: 8 }}>
+                  <button className="btn btn-sm" disabled={!!busy} onClick={openVersionCenter}>
+                    版本中心
+                  </button>
+                  <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={handleDownloadLatestCodex}>
+                    <Download size={13} /> 立即下载更新 Codex
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* 首页常驻双版本状态条：一眼看清桌面端 & Codex 是否都是最新 */}
+            <div className="home-version-strip">
+              <div className="row" style={{ gap: 14, flexWrap: "wrap" }}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <strong style={{ color: "#0f172a" }}>当前桌面软件：</strong>
+                  <span className="mono">v{dash.app_version}</span>
+                  {updateInfo?.has_update ? (
+                    <span
+                      className="badge warn"
+                      style={{ cursor: "pointer" }}
+                      onClick={() => setUpdateModalOpen(true)}
+                    >
+                      发现新版 v{updateInfo.latest_version}
+                    </span>
+                  ) : updateInfo ? (
+                    <span className="badge ok">已是最新版</span>
+                  ) : (
+                    <span className="badge muted">待检查</span>
+                  )}
+                </span>
+                <span style={{ color: "#cbd5e1" }}>|</span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <strong style={{ color: "#0f172a" }}>官方 Codex：</strong>
+                  <span className="mono">{codex.installed ? `v${codex.version}` : "未安装"}</span>
+                  {codexUpdate?.has_update ? (
+                    <span
+                      className="badge warn"
+                      style={{ cursor: "pointer" }}
+                      onClick={openVersionCenter}
+                    >
+                      可升级 v{codexUpdate.latest_version}
+                    </span>
+                  ) : codexUpdate?.up_to_date ? (
+                    <span className="badge ok">已是最新版</span>
+                  ) : !codex.installed ? (
+                    <span className="badge warn">待安装</span>
+                  ) : null}
+                </span>
+              </div>
+              <div className="row" style={{ gap: 6 }}>
+                <button
+                  className="btn btn-sm"
+                  disabled={!!busy || checkingUpdate}
+                  onClick={handleManualCheckUpdate}
+                >
+                  <RefreshCw size={12} /> {checkingUpdate ? "检查中..." : "检查软件更新"}
+                </button>
+                <button
+                  className="btn btn-sm"
+                  disabled={!!busy || checkingCodexUpdate}
+                  onClick={handleCheckCodexUpdate}
+                >
+                  <Package size={12} /> {checkingCodexUpdate ? "检测中..." : "检查 Codex 更新"}
+                </button>
+              </div>
+            </div>
+
             {!cfg.guide_dismissed && (
               <div className="guide-banner">
                 <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
@@ -1194,7 +1462,7 @@ export default function App() {
                       👋 第一次用？点右边「开启悬浮一步步引导」手把手带你走一遍！
                     </div>
                     <div style={{ fontSize: 12.5, color: "#1e40af" }}>
-                      ① 检查/下载安装 Codex → ② 登录 {brand} 自动建 0.4X 对话密钥（可选绑生图/视频密钥）→ ③ 点「一键应用配置并启用」→ ④ 点「启动 / 重启 Codex」直接开用！
+                      ① 检查/下载安装 Codex → ② 登录 {brand} 自动建 0.4X 对话密钥（可选绑生图/视频密钥）→ ③ 点「一键应用配置并启用」→ ④ 点「启动 / 重启 Codex」直接开用！每一步都可以在高亮框里直接点选操作！
                     </div>
                   </div>
                   <div className="row" style={{ flexShrink: 0 }}>
@@ -1214,13 +1482,19 @@ export default function App() {
             )}
 
             <div className="grid-3">
-              {/* 卡片 1：首页仅展示清爽状态；下载/关闭/卸载集中在「线路与模型设置」 */}
+              {/* 卡片 1：首页展示清爽状态 + 直达安装/升级入口（方便第一步悬浮引导直接点） */}
               <div className="card" style={{ marginBottom: 0 }} data-tour="tour-codex">
                 <div className="card-title">1. 官方原版 Codex</div>
                 <div style={{ marginBottom: 8, display: "flex", flexWrap: "wrap", gap: 6 }}>
                   <span className={`badge ${codex.installed ? "ok" : "warn"}`}>
                     {codex.installed ? `已安装 v${codex.version || "官方版"}` : "尚未安装"}
                   </span>
+                  {codex.installed && codexUpdate?.up_to_date && (
+                    <span className="badge info">已是最新</span>
+                  )}
+                  {codex.installed && codexUpdate?.has_update && (
+                    <span className="badge warn">可升级 v{codexUpdate.latest_version}</span>
+                  )}
                   {codex.running && <span className="badge warn">运行中</span>}
                   {(codex.other_versions_count || 0) > 0 && (
                     <span className="badge warn">
@@ -1228,14 +1502,21 @@ export default function App() {
                     </span>
                   )}
                 </div>
-                <div style={{ fontSize: 12, color: "#64748b", marginBottom: !codex.installed ? 10 : 0 }}>
-                  {codex.installed
-                    ? "已就绪！后续自动跟随官方更新。如需下载安装包、关闭或卸载 Codex，请前往左侧「线路与模型设置」。"
-                    : "尚未安装官方 Codex，请前往左侧「线路与模型设置」下载安装到本目录。"}
+                <div style={{ fontSize: 12, color: "#64748b", marginBottom: !codex.installed || codexUpdate?.has_update ? 10 : 0 }}>
+                  {!codex.installed
+                    ? "尚未安装官方原版 Codex，点击下方按钮立即高速下载安装。"
+                    : codexUpdate?.has_update
+                    ? `云端已同步官方最新原版 v${codexUpdate.latest_version}，点下方按钮即可快速下载覆盖升级。`
+                    : "已就绪！后续自动跟随官方更新。如需换版本、关闭或卸载 Codex，可去左侧「线路与模型设置」。"}
                 </div>
                 {!codex.installed && (
-                  <button className="btn btn-sm btn-primary" onClick={() => setTab("settings")}>
-                    去设置下载安装 <ArrowRight size={13} />
+                  <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={openVersionCenter}>
+                    <Download size={13} /> 立即下载安装 Codex
+                  </button>
+                )}
+                {codex.installed && codexUpdate?.has_update && (
+                  <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={handleDownloadLatestCodex}>
+                    <Download size={13} /> 一键更新到 v{codexUpdate.latest_version}
                   </button>
                 )}
               </div>
@@ -1509,44 +1790,140 @@ export default function App() {
                   {dash.logged_in && <span className="badge ok">已登录：{cfg.username}</span>}
                   {isAdmin && <span className="badge warn">👑 {adminBadgeLabel}</span>}
                 </div>
-                {dash.logged_in && (
-                  <button className="btn btn-sm" disabled={!!busy} onClick={handleLogout}>
-                    <LogOut size={13} /> 退出登录
-                  </button>
-                )}
+                <div className="row" style={{ gap: 6 }}>
+                  {dash.logged_in && (
+                    <button
+                      className="btn btn-sm"
+                      disabled={!!busy}
+                      onClick={() => run("正在刷新分组列表...", () => loadGroupsAndAutoPick())}
+                    >
+                      <RefreshCw size={13} /> 刷新分组
+                    </button>
+                  )}
+                  {dash.logged_in && (
+                    <button className="btn btn-sm" disabled={!!busy} onClick={handleLogout}>
+                      <LogOut size={13} /> 退出登录
+                    </button>
+                  )}
+                </div>
               </div>
               <p className="card-sub">
-                登录成功后会自动读取你账号下所有可用分组与倍率，帮你在下面一键复用或创建对话、生图、视频专属密钥。开启下方「记住登录」后，账号凭据与已绑定密钥均通过系统安全加密（{isMacOS ? "macOS 钥匙串" : "Windows DPAPI"}）保存，下次打开软件自动登录并加载全部分组与密钥。
+                登录成功后会自动读取你账号下所有可用分组与倍率，帮你在下面一键复用或创建对话、生图、视频专属密钥。开启下方「记住登录」后，凭据通过系统加密（{isMacOS ? "macOS 钥匙串" : "Windows DPAPI"}）保存，下次打开自动登录。
               </p>
-              <div className="row">
-                <input
-                  className="input"
-                  style={{ maxWidth: 230 }}
-                  placeholder={`${brand} 用户名或邮箱`}
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                />
-                <input
-                  type="password"
-                  className="input"
-                  style={{ maxWidth: 230 }}
-                  placeholder={dash.logged_in && dash.has_saved_account ? "已加密记住密码（可直接切换分组）" : "登录密码"}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                />
-                <button className="btn btn-primary" disabled={!!busy} onClick={handleLogin}>
-                  {dash.logged_in ? "重新登录" : "登录并拉取分组"}
-                </button>
-                {dash.logged_in && (
+
+              {/* 站点开启了 Cloudflare Turnstile 人机验证时的贴心提示 */}
+              {site.turnstile_check && !dash.logged_in && (
+                <div
+                  style={{
+                    background: "#eff6ff",
+                    border: "1px solid #bfdbfe",
+                    borderRadius: 10,
+                    padding: "9px 12px",
+                    marginBottom: 12,
+                    fontSize: 12.5,
+                    color: "#1e40af",
+                    lineHeight: 1.55,
+                  }}
+                >
+                  🛡 检测到 <strong>{brand}</strong> 已开启 Cloudflare 人机验证，直接输入账号密码会被站点拦截（提示 Turnstile token 为空）。
+                  {site.browser_auth_ready
+                    ? "请直接点下方蓝色「浏览器一键授权登录」，或使用「系统访问令牌」免验证登录（一次保存，以后永久自动登录）！"
+                    : "已为你自动切换到「系统访问令牌登录（免人机验证）」：去网页个人设置复制一下「用户 ID」和「系统访问令牌」，填一次即可加密保存、永久免验证自动登录！"}
+                </div>
+              )}
+
+              {/* 网页端支持 /codex-auth 时，展示最省心的「浏览器一键授权登录」按钮 */}
+              {site.browser_auth_ready && (
+                <div style={{ marginBottom: 12 }}>
                   <button
-                    className="btn"
+                    className="btn btn-primary"
                     disabled={!!busy}
-                    onClick={() => run("正在刷新分组列表...", () => loadGroupsAndAutoPick())}
+                    onClick={handleStartBrowserAuth}
                   >
-                    刷新分组
+                    <Globe size={15} /> {dash.logged_in ? "用浏览器重新授权切换账号" : "浏览器一键授权登录（推荐 · 自动过人机验证/两步验证）"}
                   </button>
-                )}
+                </div>
+              )}
+
+              <div className="seg-tabs">
+                <button
+                  className={`seg-tab ${loginMethod === "token" ? "active" : ""}`}
+                  onClick={() => {
+                    setLoginMethod("token");
+                    setLoginMethodPicked(true);
+                  }}
+                >
+                  系统访问令牌登录{site.turnstile_check ? "（推荐 · 免人机验证）" : "（免验证码）"}
+                </button>
+                <button
+                  className={`seg-tab ${loginMethod === "password" ? "active" : ""}`}
+                  onClick={() => {
+                    setLoginMethod("password");
+                    setLoginMethodPicked(true);
+                  }}
+                >
+                  账号密码登录{site.turnstile_check ? "（需站点关闭人机验证）" : ""}
+                </button>
               </div>
+
+              {loginMethod === "token" ? (
+                <div>
+                  <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <input
+                      className="input"
+                      style={{ maxWidth: 140 }}
+                      placeholder="用户 ID（数字）"
+                      value={accessUserID}
+                      onChange={(e) => setAccessUserID(e.target.value)}
+                    />
+                    <input
+                      type="password"
+                      className="input"
+                      style={{ flex: 1, minWidth: 220 }}
+                      placeholder="粘贴网页个人设置里的「系统访问令牌 (Access Token)」"
+                      value={accessTokenInput}
+                      onChange={(e) => setAccessTokenInput(e.target.value)}
+                    />
+                    <button className="btn btn-primary" disabled={!!busy} onClick={handleLoginWithAccessToken}>
+                      {dash.logged_in ? "更新令牌登录" : "验证令牌并登录"}
+                    </button>
+                    {site.site_url && (
+                      <button
+                        className="btn"
+                        type="button"
+                        onClick={() => api.openExternalURL(`${site.site_url.replace(/\/+$/, "")}/profile?tab=account-settings`)}
+                      >
+                        <ExternalLink size={14} /> 去网页获取 ID 与令牌
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12, color: "#64748b", marginTop: 8 }}>
+                    💡 获取方式：点右边「去网页获取 ID 与令牌」登录网页 → 在「个人设置 / 账号设置」里查看你的数字用户 ID，并点「生成系统访问令牌」复制粘贴到这里即可（永不过期、不触发人机验证）。
+                  </div>
+                </div>
+              ) : (
+                <div className="row">
+                  <input
+                    className="input"
+                    style={{ maxWidth: 230 }}
+                    placeholder={`${brand} 用户名或邮箱`}
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                  />
+                  <input
+                    type="password"
+                    className="input"
+                    style={{ maxWidth: 230 }}
+                    placeholder={dash.logged_in && dash.has_saved_account ? "已加密记住凭据（可直接切换分组）" : "登录密码"}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                  />
+                  <button className="btn btn-primary" disabled={!!busy} onClick={handleLogin}>
+                    {dash.logged_in ? "重新登录" : "登录并拉取分组"}
+                  </button>
+                </div>
+              )}
+
               <div className="row" style={{ marginTop: 10, justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                 <label
                   style={{
@@ -1565,7 +1942,7 @@ export default function App() {
                     onChange={(e) => handleToggleRememberLogin(e.target.checked)}
                   />
                   <span>
-                    记住中转站账号密码与登录状态，下次打开自动登录（已通过系统加密保存，点退出登录自动清除）
+                    记住中转站登录凭据与状态，下次打开自动登录（已通过系统加密保存，点退出登录自动清除）
                   </span>
                 </label>
                 {dash.has_saved_account && (
@@ -1697,7 +2074,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid-3" style={{ marginBottom: 0 }}>
+              <div className="grid-3" style={{ marginBottom: 12 }}>
                 <div className="field">
                   <label>默认生图模型（来自生图分组实时清单）</label>
                   <select
@@ -1741,6 +2118,27 @@ export default function App() {
                     ))}
                   </select>
                 </div>
+              </div>
+
+              <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: 12, color: "#64748b" }}>
+                  选好后可以直接点右侧保存，也可以往下继续调视频默认参数一起保存。
+                </span>
+                <button
+                  className="btn btn-sm btn-primary"
+                  disabled={!!busy}
+                  onClick={() =>
+                    run("正在保存生图与生视频设置...", async () => {
+                      const res = await api.saveMediaPreferences(mediaForm);
+                      applyDashboard(res.dashboard);
+                      setMediaSaved(true);
+                      notify("ok", res.message, !!res.need_restart_codex);
+                      maybePromptRestart(res);
+                    })
+                  }
+                >
+                  <Check size={13} /> 保存生图/视频偏好
+                </button>
               </div>
             </div>
 
@@ -1858,6 +2256,7 @@ export default function App() {
                   run("正在保存生图与生视频设置...", async () => {
                     const res = await api.saveMediaPreferences(mediaForm);
                     applyDashboard(res.dashboard);
+                    setMediaSaved(true);
                     notify("ok", res.message, !!res.need_restart_codex);
                     maybePromptRestart(res);
                   })
@@ -2314,36 +2713,53 @@ export default function App() {
                 暂未获取到离线镜像版本，请点击上方官方按钮直接安装。
               </div>
             ) : (
-              manifest.packages.map((pkg, idx) => (
-                <div className="ver-row" key={`${pkg.version}-${pkg.filename}-${idx}`}>
-                  <div style={{ minWidth: 0 }}>
-                    <div className="row" style={{ gap: 6, marginBottom: 3 }}>
-                      <strong>{pkg.version}</strong>
-                      {pkg.is_latest && <span className="badge ok">最新版</span>}
-                      {pkg.source_tag && <span className="badge info">{pkg.source_tag}</span>}
-                      {pkg.size_mb && pkg.size_mb > 0 && (
-                        <span className="badge muted">{pkg.size_mb.toFixed(0)} MB</span>
+              manifest.packages.map((pkg, idx) => {
+                const cmp = codex.installed && codex.version ? compareVersionNums(pkg.version, codex.version) : 1;
+                const isNewer = !codex.installed || cmp > 0;
+                const isSame = codex.installed && !!codex.version && cmp === 0;
+                const isOlder = codex.installed && !!codex.version && cmp < 0;
+                return (
+                  <div className="ver-row" key={`${pkg.version}-${pkg.filename}-${idx}`}>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="row" style={{ gap: 6, marginBottom: 3 }}>
+                        <strong>{pkg.version}</strong>
+                        {!codex.installed && pkg.is_latest && <span className="badge ok">官方最新版</span>}
+                        {codex.installed && isNewer && <span className="badge ok">可升级新版</span>}
+                        {isSame && <span className="badge info">已安装此版本（当前最新）</span>}
+                        {isOlder && <span className="badge muted">低于本机版本（仅降级用）</span>}
+                        {pkg.source_tag && <span className="badge info">{pkg.source_tag}</span>}
+                        {pkg.size_mb && pkg.size_mb > 0 && (
+                          <span className="badge muted">{pkg.size_mb.toFixed(0)} MB</span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 12, color: "#64748b" }}>
+                        文件：<span className="mono">{pkg.filename}</span>
+                        {pkg.released_at ? ` · 同步于 ${pkg.released_at}` : ""}
+                      </div>
+                      {pkg.notes && (
+                        <div style={{ fontSize: 12, color: "#475569", marginTop: 3 }}>{pkg.notes}</div>
                       )}
                     </div>
-                    <div style={{ fontSize: 12, color: "#64748b" }}>
-                      文件：<span className="mono">{pkg.filename}</span>
-                      {pkg.released_at ? ` · 同步于 ${pkg.released_at}` : ""}
-                    </div>
-                    {pkg.notes && (
-                      <div style={{ fontSize: 12, color: "#475569", marginTop: 3 }}>{pkg.notes}</div>
-                    )}
+                    <button
+                      className={`btn btn-sm ${isNewer ? "btn-primary" : ""}`}
+                      style={{ flexShrink: 0 }}
+                      disabled={!!busy}
+                      onClick={() => handleDownloadVersion(pkg.url, pkg.filename)}
+                    >
+                      <Download size={13} />
+                      {pkg.url.startsWith("local://")
+                        ? "打开安装"
+                        : isOlder
+                        ? "下载此旧版"
+                        : isSame
+                        ? "重新下载"
+                        : codex.installed
+                        ? "下载并升级"
+                        : "下载并安装"}
+                    </button>
                   </div>
-                  <button
-                    className="btn btn-sm btn-primary"
-                    style={{ flexShrink: 0 }}
-                    disabled={!!busy}
-                    onClick={() => handleDownloadVersion(pkg.url, pkg.filename)}
-                  >
-                    <Download size={13} />
-                    {pkg.url.startsWith("local://") ? "打开安装" : "下载并安装"}
-                  </button>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>

@@ -2,13 +2,20 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/6606ai/6606codex/internal/api6606"
@@ -40,6 +47,13 @@ type App struct {
 	lastUpdateInfo   *updater.UpdateCheckResult
 	lastNoticeURL    string
 	pendingLoginPass string
+
+	capMu            sync.RWMutex
+	turnstileCheck   bool
+	browserAuthReady bool
+
+	browserAuthMu  sync.Mutex
+	browserAuthSrv *http.Server
 }
 
 func NewApp(edition config.Edition, version string, autoStarted bool) *App {
@@ -66,8 +80,11 @@ func (a *App) startup(ctx context.Context) {
 	// 启动时顺手清理上次自动更新可能残留的 .old / .new 文件
 	updater.CleanupLeftoverFiles()
 	if a.edition == config.EditionAgent {
-		// 后台联网同步站点名称、Logo、文档和专属线路，完成后主动推送刷新前端界面，不阻塞窗口启动
+		// 后台联网同步站点名称、Logo、文档、人机验证状态和专属线路，完成后主动推送刷新前端界面，不阻塞窗口启动
 		go a.loadAndSyncAgentProfile(ctx)
+	} else {
+		// 主站版后台检测站点 Turnstile 状态与网页一键授权能力
+		go a.syncSiteAuthCapabilities(ctx, config.GetActiveProfile().SiteURL)
 	}
 
 	// 开机自启默认开启：首次运行自动写入开机启动项；若用户后续在设置里手动关闭，则尊重用户选择不再重开
@@ -236,6 +253,7 @@ func (a *App) applyAgentDiscovery(ctx context.Context, prof config.RuntimeProfil
 		if len(statusInfo.Routes) > 0 {
 			prof.Routes = statusInfo.Routes
 		}
+		a.setSiteAuthCapabilities(statusInfo.TurnstileCheck, api6606.CheckBrowserAuthReady(ctx, prof.SiteURL))
 		a.agentInitError = ""
 	} else if err != nil {
 		a.agentInitError = "已读取站点域名，但自动拉取站点信息失败（可检查网络后点「刷新状态」）：" + err.Error()
@@ -260,16 +278,58 @@ func (a *App) applyAgentDiscovery(ctx context.Context, prof config.RuntimeProfil
 }
 
 type SiteView struct {
-	Edition         string                  `json:"edition"` // "main" | "agent"
-	AgentConfigured bool                    `json:"agent_configured"`
-	AgentConfigPath string                  `json:"agent_config_path"`
-	AgentInitError  string                  `json:"agent_init_error"`
-	BrandName       string                  `json:"brand_name"`
-	ShortBadge      string                  `json:"short_badge"`
-	LogoURL         string                  `json:"logo_url"`
-	SiteURL         string                  `json:"site_url"`
-	DocsURL         string                  `json:"docs_url"`
-	Routes          []config.APIRouteOption `json:"routes"`
+	Edition          string                  `json:"edition"` // "main" | "agent"
+	AgentConfigured  bool                    `json:"agent_configured"`
+	AgentConfigPath  string                  `json:"agent_config_path"`
+	AgentInitError   string                  `json:"agent_init_error"`
+	BrandName        string                  `json:"brand_name"`
+	ShortBadge       string                  `json:"short_badge"`
+	LogoURL          string                  `json:"logo_url"`
+	SiteURL          string                  `json:"site_url"`
+	DocsURL          string                  `json:"docs_url"`
+	TurnstileCheck   bool                    `json:"turnstile_check"`
+	BrowserAuthReady bool                    `json:"browser_auth_ready"`
+	Routes           []config.APIRouteOption `json:"routes"`
+}
+
+type CodexUpdateCheck struct {
+	Installed        bool    `json:"installed"`
+	InstalledVersion string  `json:"installed_version"`
+	LatestVersion    string  `json:"latest_version"`
+	HasUpdate        bool    `json:"has_update"`
+	UpToDate         bool    `json:"up_to_date"`
+	LatestFilename   string  `json:"latest_filename"`
+	LatestURL        string  `json:"latest_url"`
+	LatestSizeMB     float64 `json:"latest_size_mb"`
+	UpdatedAt        string  `json:"updated_at"`
+	Source           string  `json:"source"`
+}
+
+func (a *App) setSiteAuthCapabilities(turnstileCheck, browserAuthReady bool) {
+	a.capMu.Lock()
+	a.turnstileCheck = turnstileCheck
+	a.browserAuthReady = browserAuthReady
+	a.capMu.Unlock()
+}
+
+func (a *App) getSiteAuthCapabilities() (turnstileCheck, browserAuthReady bool) {
+	a.capMu.RLock()
+	turnstileCheck = a.turnstileCheck
+	browserAuthReady = a.browserAuthReady
+	a.capMu.RUnlock()
+	return
+}
+
+func (a *App) syncSiteAuthCapabilities(ctx context.Context, siteURL string) {
+	var turnstileOn bool
+	if st, err := api6606.FetchSiteStatus(ctx, siteURL); err == nil && st != nil {
+		turnstileOn = st.TurnstileCheck
+	}
+	browserReady := api6606.CheckBrowserAuthReady(ctx, siteURL)
+	a.setSiteAuthCapabilities(turnstileOn, browserReady)
+	if a.ctx != nil {
+		wailsRuntime.EventsEmit(a.ctx, "site:profile-updated", a.GetDashboard())
+	}
 }
 
 type DashboardState struct {
@@ -349,18 +409,22 @@ func (a *App) GetDashboard() DashboardState {
 		}
 	}
 
+	turnstileOn, browserReady := a.getSiteAuthCapabilities()
+
 	return DashboardState{
 		Site: SiteView{
-			Edition:         string(prof.Edition),
-			AgentConfigured: prof.AgentConfigured,
-			AgentConfigPath: prof.AgentConfigPath,
-			AgentInitError:  a.agentInitError,
-			BrandName:       prof.BrandName,
-			ShortBadge:      prof.ShortBadge,
-			LogoURL:         prof.LogoURL,
-			SiteURL:         prof.SiteURL,
-			DocsURL:         prof.DocsURL,
-			Routes:          prof.Routes,
+			Edition:          string(prof.Edition),
+			AgentConfigured:  prof.AgentConfigured,
+			AgentConfigPath:  prof.AgentConfigPath,
+			AgentInitError:   a.agentInitError,
+			BrandName:        prof.BrandName,
+			ShortBadge:       prof.ShortBadge,
+			LogoURL:          prof.LogoURL,
+			SiteURL:          prof.SiteURL,
+			DocsURL:          prof.DocsURL,
+			TurnstileCheck:   turnstileOn,
+			BrowserAuthReady: browserReady,
+			Routes:           prof.Routes,
 		},
 		Config:           &viewCfg,
 		Codex:            codexSt,
@@ -469,21 +533,26 @@ func (a *App) persistAccountLogin(cfg *config.AppConfig, user api6606.UserInfo, 
 	if a.client == nil || strings.TrimSpace(user.Username) == "" {
 		return
 	}
-	// 如果本次仅通过 Cookie 刷新未带明文密码，保留此前已加密存过的密码
+	// 如果本次仅通过 Cookie 刷新未带明文密码或 AccessToken，保留此前已加密存过的对应字段
 	pw := password
-	if pw == "" {
-		if existing, err := secret.LoadAccount(); err == nil && existing != nil &&
-			strings.EqualFold(existing.SiteURL, a.client.SiteURL) &&
-			strings.EqualFold(existing.Username, user.Username) {
+	accTok := strings.TrimSpace(a.client.AccessToken)
+	if existing, err := secret.LoadAccount(); err == nil && existing != nil &&
+		strings.EqualFold(existing.SiteURL, a.client.SiteURL) &&
+		(strings.EqualFold(existing.Username, user.Username) || (existing.UserID > 0 && existing.UserID == user.ID)) {
+		if pw == "" {
 			pw = existing.Password
+		}
+		if accTok == "" {
+			accTok = existing.AccessToken
 		}
 	}
 	_ = secret.SaveAccount(secret.AccountCredential{
-		SiteURL:  a.client.SiteURL,
-		Username: user.Username,
-		Password: pw,
-		UserID:   user.ID,
-		Cookies:  a.client.ExportCookies(),
+		SiteURL:     a.client.SiteURL,
+		Username:    user.Username,
+		Password:    pw,
+		AccessToken: accTok,
+		UserID:      user.ID,
+		Cookies:     a.client.ExportCookies(),
 	})
 }
 
@@ -573,6 +642,128 @@ func (a *App) Verify2FA6606(code string) (*api6606.LoginResult, error) {
 	return res, nil
 }
 
+// LoginWithAccessToken 使用中转站「系统访问令牌 (Access Token)」与用户 ID 登录（官方原生接口，完美支持开启 Turnstile 人机验证与两步验证的站点，且永不过期）。
+func (a *App) LoginWithAccessToken(userID int, accessToken string) (*api6606.LoginResult, error) {
+	if a.edition == config.EditionAgent && !config.GetActiveProfile().AgentConfigured {
+		return nil, errors.New("请先在程序同目录的 site.json 中填写站点域名")
+	}
+	user, err := a.client.LoginWithAccessToken(a.bgCtx(), userID, accessToken)
+	if err != nil {
+		return nil, err
+	}
+	cfg, _ := config.Load()
+	cfg.Username = user.Username
+	cfg.UserID = user.ID
+	_ = config.Save(cfg)
+	a.persistAccountLogin(cfg, *user, "")
+	_ = a.restoreMissingRoleKeysFromAccount(a.bgCtx())
+	return &api6606.LoginResult{User: *user}, nil
+}
+
+// StartBrowserAuth 启动 RFC 8252 本地回环监听并打开真实浏览器进入站点授权页（用户在真实浏览器完成 Turnstile/微信/两步验证后一键回传授权，绝不绕过人机验证）。
+func (a *App) StartBrowserAuth() (*ActionResult, error) {
+	prof := config.GetActiveProfile()
+	if a.edition == config.EditionAgent && !prof.AgentConfigured {
+		return nil, errors.New("请先在程序同目录的 site.json 中填写站点域名")
+	}
+	siteBase := strings.TrimRight(strings.TrimSpace(prof.SiteURL), "/")
+	if siteBase == "" {
+		siteBase = config.SiteURL
+	}
+
+	nonceBytes := make([]byte, 24)
+	if _, err := rand.Read(nonceBytes); err != nil {
+		return nil, fmt.Errorf("生成安全状态码失败: %w", err)
+	}
+	state := hex.EncodeToString(nonceBytes)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("无法启动本地授权回调服务: %w", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	mux := http.NewServeMux()
+	var srv *http.Server
+	var finishOnce sync.Once
+	stopServer := func() {
+		finishOnce.Do(func() {
+			go func() {
+				time.Sleep(1200 * time.Millisecond)
+				if srv != nil {
+					_ = srv.Shutdown(context.Background())
+				}
+			}()
+		})
+	}
+
+	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		gotState := strings.TrimSpace(r.URL.Query().Get("state"))
+		if subtle.ConstantTimeCompare([]byte(gotState), []byte(state)) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:40px;text-align:center"><h2>授权状态校验失败</h2><p>请回到桌面软件重新点击「浏览器一键授权登录」。</p></body>`))
+			return
+		}
+		uidStr := strings.TrimSpace(r.URL.Query().Get("uid"))
+		tok := strings.TrimSpace(r.URL.Query().Get("token"))
+		uid, uerr := strconv.Atoi(uidStr)
+		if uerr != nil || uid <= 0 || tok == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:40px;text-align:center"><h2>未收到完整授权凭据</h2><p>请确认已在网页登录并重新点击「确认授权」。</p></body>`))
+			return
+		}
+
+		loginRes, lerr := a.LoginWithAccessToken(uid, tok)
+		if lerr != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:40px;text-align:center"><h2>授权验证未通过</h2><p>` + lerr.Error() + `</p></body>`))
+			return
+		}
+
+		groups, _ := a.client.GetUserGroups(context.Background())
+		payload := AutoLoginResult{
+			LoggedIn:     true,
+			AutoRestored: true,
+			Message:      fmt.Sprintf("网页一键授权登录成功！欢迎 %s，已加密记住登录态并加载 %d 个可用分组。", loginRes.User.Username, len(groups)),
+			Groups:       groups,
+			Dashboard:    a.GetDashboard(),
+		}
+		if a.ctx != nil {
+			wailsRuntime.EventsEmit(a.ctx, "auth:browser-done", payload)
+		}
+		go a.ShowWindow()
+		stopServer()
+
+		_, _ = w.Write([]byte(`<!doctype html><meta charset="utf-8"><title>授权成功</title><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f8fafc;color:#0f172a;display:grid;place-items:center;min-height:100vh;margin:0"><div style="background:#fff;border:1px solid #bfdbfe;border-radius:16px;padding:32px 36px;max-width:440px;text-align:center;box-shadow:0 12px 32px rgba(15,23,42,.08)"><div style="font-size:38px;margin-bottom:8px">✅</div><h2 style="margin:0 0 10px">桌面端授权登录成功！</h2><p style="color:#475569;font-size:14px;line-height:1.6;margin:0">账号已安全同步回桌面软件，现在可以关闭这个网页标签，直接回到 Codex 管家继续操作。</p></div><script>setTimeout(function(){window.close();},2200);</script></body>`))
+	})
+
+	srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+
+	a.browserAuthMu.Lock()
+	if a.browserAuthSrv != nil {
+		_ = a.browserAuthSrv.Close()
+	}
+	a.browserAuthSrv = srv
+	a.browserAuthMu.Unlock()
+
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	// 最长等待 5 分钟自动关闭本地回调端口
+	time.AfterFunc(5*time.Minute, stopServer)
+
+	authURL := fmt.Sprintf("%s/codex-auth?port=%d&state=%s", siteBase, port, url.QueryEscape(state))
+	if a.ctx != nil {
+		wailsRuntime.BrowserOpenURL(a.ctx, authURL)
+	}
+	return &ActionResult{
+		Success:   true,
+		Message:   "已为您打开浏览器授权页面！请在浏览器完成登录（含人机验证）后点击「确认授权」，桌面端会自动完成登录并拉取分组。",
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
 // TryAutoLogin 启动时自动从系统加密存储读取上次保存的中转站会话/账号密码并完成免密登录，同时自动拉取分组与找回已有密钥。
 func (a *App) TryAutoLogin() AutoLoginResult {
 	ctx := a.bgCtx()
@@ -602,15 +793,22 @@ func (a *App) TryAutoLogin() AutoLoginResult {
 	}
 
 	var loggedUser *api6606.UserInfo
-	// 1. 优先恢复加密保存的登录会话 Cookie（兼容已开两步验证的账号）
-	if len(cred.Cookies) > 0 {
+	// 1. 优先恢复加密保存的系统访问令牌（永久有效、天然免 Turnstile 人机验证与两步验证）
+	if strings.TrimSpace(cred.AccessToken) != "" && cred.UserID > 0 {
+		if u, uerr := a.client.LoginWithAccessToken(ctx, cred.UserID, cred.AccessToken); uerr == nil && u != nil && u.ID > 0 {
+			loggedUser = u
+		}
+	}
+	// 2. 其次恢复加密保存的登录会话 Cookie（兼容两步验证账号）
+	if loggedUser == nil && len(cred.Cookies) > 0 {
 		a.client.ImportCookies(cred.Cookies, cred.UserID)
 		if u, uerr := a.client.GetSelf(ctx); uerr == nil && u != nil && u.ID > 0 {
 			loggedUser = u
 		}
 	}
-	// 2. 若会话已过期且本地加密存有密码，则自动静默重新登录刷新会话
-	if loggedUser == nil && strings.TrimSpace(cred.Password) != "" {
+	// 3. 若会话已过期且站点未开 Turnstile 且本地加密存有密码，自动静默重新登录刷新会话
+	turnstileOn, _ := a.getSiteAuthCapabilities()
+	if loggedUser == nil && !turnstileOn && strings.TrimSpace(cred.Password) != "" {
 		freshClient := api6606.NewClientForSite(a.client.SiteURL)
 		if loginRes, lerr := freshClient.Login(ctx, cred.Username, cred.Password); lerr == nil && loginRes != nil && !loginRes.Need2FA && loginRes.User.ID > 0 {
 			a.client = freshClient
@@ -1256,6 +1454,57 @@ func (a *App) PickOutputDirectory() (string, error) {
 func (a *App) FetchCodexVersions() installer.CodexManifest {
 	cfg, _ := config.Load()
 	return installer.FetchAvailableVersions(a.bgCtx(), cfg.ManifestURL, cfg.OfflineDownloadURL)
+}
+
+func isNumericVersion(v string) bool {
+	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V"))
+	if s == "" || !strings.Contains(s, ".") {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && r != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// CheckCodexUpdate 对比本机已安装 Codex 版本与云端最新原版离线包版本，绝不误把旧版标为可升级。
+func (a *App) CheckCodexUpdate() CodexUpdateCheck {
+	ctx := a.bgCtx()
+	codexSt := installer.Detect(ctx)
+	manifest := a.FetchCodexVersions()
+	res := CodexUpdateCheck{
+		Installed:        codexSt.Installed,
+		InstalledVersion: strings.TrimSpace(codexSt.Version),
+		UpdatedAt:        manifest.UpdatedAt,
+		Source:           manifest.Source,
+	}
+
+	var best *installer.CodexVersionItem
+	for i := range manifest.Packages {
+		p := &manifest.Packages[i]
+		if strings.HasPrefix(p.URL, "local://") || !isNumericVersion(p.Version) {
+			continue
+		}
+		if best == nil || updater.CompareVersions(p.Version, best.Version) > 0 {
+			best = p
+		}
+	}
+	if best == nil {
+		return res
+	}
+	res.LatestVersion = strings.TrimSpace(best.Version)
+	res.LatestFilename = best.Filename
+	res.LatestURL = best.URL
+	res.LatestSizeMB = best.SizeMB
+
+	if codexSt.Installed && isNumericVersion(codexSt.Version) {
+		cmp := updater.CompareVersions(codexSt.Version, best.Version)
+		res.HasUpdate = cmp < 0
+		res.UpToDate = cmp >= 0
+	}
+	return res
 }
 
 // DownloadCodexVersion 优先从 R2 加速地址下载官方安装包到当前目录；如连不上或下载超时，自动切换到服务器兜底地址继续下载。
