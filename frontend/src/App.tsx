@@ -1298,7 +1298,60 @@ export default function App() {
           </div>
         )}
 
-        {busy && !dlProgress && (
+        {/* 实时桌面软件自身更新进度条（无论从首页横幅还是弹窗点更新，均直观显示进度与网速） */}
+        {updateProgress &&
+          (updateProgress.status === "downloading" ||
+            updateProgress.status === "verifying" ||
+            updateProgress.status === "applying") && (
+            <div className="download-box">
+              <div className="row" style={{ justifyContent: "space-between", gap: 10 }}>
+                <strong style={{ color: "#1d4ed8", fontSize: 14 }}>
+                  <Download size={15} style={{ verticalAlign: "-2px", marginRight: 6 }} />
+                  {updateProgress.status === "applying"
+                    ? "校验通过！正在原地替换程序并自动重启..."
+                    : updateProgress.status === "verifying"
+                    ? "下载完成！正在校验安装包完整性..."
+                    : updateProgress.message || "正在下载桌面软件新版本..."}
+                </strong>
+                <span style={{ fontSize: 12.5, color: "#1e40af", fontWeight: 700, flexShrink: 0 }}>
+                  {updateProgress.status === "verifying" || updateProgress.status === "applying"
+                    ? "100%"
+                    : updateProgress.percent > 0
+                    ? `${updateProgress.percent.toFixed(1)}%`
+                    : "连接中..."}
+                  {updateProgress.total_mb > 0
+                    ? `（${updateProgress.downloaded_mb.toFixed(1)} MB / ${updateProgress.total_mb.toFixed(1)} MB`
+                    : updateProgress.downloaded_mb > 0
+                    ? `（已下载 ${updateProgress.downloaded_mb.toFixed(1)} MB`
+                    : ""}
+                  {updateProgress.speed_mb > 0
+                    ? ` · ${updateProgress.speed_mb.toFixed(1)} MB/s）`
+                    : updateProgress.downloaded_mb > 0
+                    ? "）"
+                    : ""}
+                </span>
+              </div>
+              <div className="progress-track">
+                <div
+                  className="progress-fill"
+                  style={{
+                    width: `${
+                      updateProgress.status === "verifying" || updateProgress.status === "applying"
+                        ? 100
+                        : Math.max(4, updateProgress.percent)
+                    }%`,
+                  }}
+                />
+              </div>
+              <div style={{ fontSize: 12, color: "#475569" }}>
+                {updateInfo?.latest_version
+                  ? `正在升级到 v${updateInfo.latest_version}（下载完成后自动校验并无缝重启，你的所有加密密钥与配置完整保留）`
+                  : "下载完成后将自动校验并无缝重启，请稍候片刻..."}
+              </div>
+            </div>
+          )}
+
+        {busy && !dlProgress && !(updateProgress && updateProgress.status !== "error" && updateProgress.status !== "done") && (
           <div className="toast warn">
             <span>⏳ {busy}</span>
           </div>
@@ -1367,7 +1420,12 @@ export default function App() {
                     查看详情
                   </button>
                   <button className="btn btn-sm btn-primary" disabled={!!busy} onClick={handleDownloadAndInstallUpdate}>
-                    <Download size={13} /> 立即一键更新
+                    <Download size={13} />{" "}
+                    {updateProgress && updateProgress.status === "downloading"
+                      ? `下载中 ${updateProgress.percent > 0 ? `${updateProgress.percent.toFixed(0)}%` : "..."}`
+                      : updateProgress && (updateProgress.status === "verifying" || updateProgress.status === "applying")
+                      ? "正在安装重启..."
+                      : "立即一键更新"}
                   </button>
                 </div>
               </div>
@@ -3084,15 +3142,37 @@ export default function App() {
 
             {updateProgress && (
               <div className="download-box" style={{ marginBottom: 14 }}>
-                <div className="row" style={{ justifyContent: "space-between" }}>
+                <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
                   <strong style={{ color: "#1d4ed8", fontSize: 13.5 }}>{updateProgress.message}</strong>
-                  <span style={{ fontSize: 12, color: "#1e40af", fontWeight: 600 }}>
-                    {updateProgress.percent > 0 ? `${updateProgress.percent.toFixed(1)}%` : ""}
-                    {updateProgress.speed_mb > 0 ? ` · ${updateProgress.speed_mb.toFixed(1)} MB/s` : ""}
+                  <span style={{ fontSize: 12, color: "#1e40af", fontWeight: 700, flexShrink: 0 }}>
+                    {updateProgress.status === "verifying" || updateProgress.status === "applying"
+                      ? "100%"
+                      : updateProgress.percent > 0
+                      ? `${updateProgress.percent.toFixed(1)}%`
+                      : "连接中..."}
+                    {updateProgress.total_mb > 0
+                      ? `（${updateProgress.downloaded_mb.toFixed(1)} / ${updateProgress.total_mb.toFixed(1)} MB`
+                      : updateProgress.downloaded_mb > 0
+                      ? `（${updateProgress.downloaded_mb.toFixed(1)} MB`
+                      : ""}
+                    {updateProgress.speed_mb > 0
+                      ? ` · ${updateProgress.speed_mb.toFixed(1)} MB/s）`
+                      : updateProgress.downloaded_mb > 0
+                      ? "）"
+                      : ""}
                   </span>
                 </div>
                 <div className="progress-track">
-                  <div className="progress-fill" style={{ width: `${Math.max(5, updateProgress.percent)}%` }} />
+                  <div
+                    className="progress-fill"
+                    style={{
+                      width: `${
+                        updateProgress.status === "verifying" || updateProgress.status === "applying"
+                          ? 100
+                          : Math.max(5, updateProgress.percent)
+                      }%`,
+                    }}
+                  />
                 </div>
               </div>
             )}
