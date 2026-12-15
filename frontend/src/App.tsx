@@ -897,6 +897,17 @@ export default function App() {
   const step3Done = cfg.image.configured || cfg.video.configured;
   const step4Done = setupReady;
 
+  const jumpToKeyRole = (role?: RoleKey) => {
+    setTab("keys");
+    if (!role) return;
+    window.setTimeout(() => {
+      const el = document.querySelector(`[data-role="${role}"]`) as HTMLElement | null;
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, 80);
+  };
+
   const renderRoleCard = (
     role: RoleKey,
     title: string,
@@ -908,7 +919,7 @@ export default function App() {
     const slot = cfg[role];
     const mode = roleTab[role];
     return (
-      <div className="card" key={role} data-tour={tourId}>
+      <div className="card" key={role} data-tour={tourId} data-role={role}>
         <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
           <div className="card-title" style={{ margin: 0 }}>
             {icon}
@@ -1154,8 +1165,23 @@ export default function App() {
           <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             当前线路：{activeRouteObj.name}
           </div>
-          <div style={{ marginTop: 3 }}>
-            接入状态：{setupReady ? "🟢 已就绪" : "🟡 待配置"}
+          <div
+            style={{
+              marginTop: 3,
+              cursor: !setupReady ? "pointer" : "default",
+              textDecoration: !setupReady ? "underline" : "none",
+              textUnderlineOffset: 3,
+            }}
+            title={!setupReady ? "点击立即前往配置" : undefined}
+            onClick={() => {
+              if (!cfg.chat.configured) {
+                jumpToKeyRole("chat");
+              } else if (!setupReady) {
+                setTab("home");
+              }
+            }}
+          >
+            接入状态：{setupReady ? "🟢 已就绪" : "🟡 待配置（点我去配）"}
           </div>
           <div style={{ marginTop: 3, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span>当前版本：v{dash.app_version || "1.0.4"}</span>
@@ -1491,20 +1517,30 @@ export default function App() {
                   ) : null}
                 </span>
               </div>
-              <div className="row" style={{ gap: 6 }}>
+              <div className="row" style={{ gap: 8 }}>
                 <button
-                  className="btn btn-sm"
+                  className={`btn btn-sm ${updateInfo?.has_update ? "btn-check-urgent" : "btn-check-app"}`}
                   disabled={!!busy || checkingUpdate}
-                  onClick={handleManualCheckUpdate}
+                  onClick={updateInfo?.has_update ? () => setUpdateModalOpen(true) : handleManualCheckUpdate}
                 >
-                  <RefreshCw size={12} /> {checkingUpdate ? "检查中..." : "检查软件更新"}
+                  <RefreshCw size={13} />{" "}
+                  {checkingUpdate
+                    ? "正在检查软件更新..."
+                    : updateInfo?.has_update
+                    ? `升级软件 v${updateInfo.latest_version}`
+                    : "检查软件更新"}
                 </button>
                 <button
-                  className="btn btn-sm"
+                  className={`btn btn-sm ${codexUpdate?.has_update ? "btn-check-urgent" : "btn-check-codex"}`}
                   disabled={!!busy || checkingCodexUpdate}
-                  onClick={handleCheckCodexUpdate}
+                  onClick={codexUpdate?.has_update ? openVersionCenter : handleCheckCodexUpdate}
                 >
-                  <Package size={12} /> {checkingCodexUpdate ? "检测中..." : "检查 Codex 更新"}
+                  <Package size={13} />{" "}
+                  {checkingCodexUpdate
+                    ? "正在检测 Codex..."
+                    : codexUpdate?.has_update
+                    ? `更新 Codex v${codexUpdate.latest_version}`
+                    : "检查 Codex 更新"}
                 </button>
               </div>
             </div>
@@ -1552,8 +1588,13 @@ export default function App() {
                   )}
                   {codex.running && <span className="badge warn">运行中</span>}
                   {(codex.other_versions_count || 0) > 0 && (
-                    <span className="badge warn">
-                      检测到 {codex.other_versions_count} 个其他版本/运行库
+                    <span
+                      className="badge warn"
+                      style={{ cursor: "pointer" }}
+                      title="点击查看或一键清理冲突版本"
+                      onClick={openUninstallModal}
+                    >
+                      检测到 {codex.other_versions_count} 个其他版本/运行库 →
                     </span>
                   )}
                 </div>
@@ -1576,59 +1617,124 @@ export default function App() {
                 )}
               </div>
 
-              <div className={`card ${isAdmin ? "card-root" : ""}`} style={{ marginBottom: 0 }}>
-                <div className="card-title">
+              <div
+                className={`card ${isAdmin ? "card-root" : ""} ${!setupReady ? "card-clickable" : ""}`}
+                style={{ marginBottom: 0, display: "flex", flexDirection: "column", justifyContent: "space-between" }}
+                title={!setupReady ? "点击直接跳转或执行对应配置" : undefined}
+                onClick={() => {
+                  if (setupReady || busy) return;
+                  if (!cfg.chat.configured) {
+                    jumpToKeyRole("chat");
+                  } else if (!codex.installed) {
+                    openVersionCenter();
+                  } else {
+                    handleApplyConfig();
+                  }
+                }}
+              >
+                <div>
+                  <div className="card-title">
+                    {isAdmin ? (
+                      <>
+                        <Crown size={15} color="#d97706" /> 2. {adminBadgeLabel}锁定诊断
+                      </>
+                    ) : (
+                      `2. ${brand} 专线接入状态`
+                    )}
+                  </div>
+                  <div style={{ marginBottom: 8 }}>
+                    <span className={`badge ${setupReady ? "ok" : "warn"}`}>
+                      {setupReady ? "已就绪，可以直接使用" : !cfg.chat.configured ? "待配置对话密钥" : "待应用配置"}
+                    </span>
+                  </div>
                   {isAdmin ? (
-                    <>
-                      <Crown size={15} color="#d97706" /> 2. {adminBadgeLabel}锁定诊断
-                    </>
+                    <div style={{ fontSize: 12, color: "#78350f" }}>
+                      <div>
+                        系统锁状态：{lock.system_locked ? "✅ 已写入 requirements.toml" : "⚠ 未写入系统锁"}
+                      </div>
+                      {lock.locked_base_url && (
+                        <div style={{ marginTop: 3 }}>
+                          锁死地址：<span className="mono">{lock.locked_base_url}</span>
+                        </div>
+                      )}
+                      <div style={{ marginTop: 3 }}>
+                        加密取 Key：{lock.auth_helper_ready ? "✅" : "⚠"} · 媒体 MCP：{lock.mcp_registered ? "✅" : "⚠"}
+                      </div>
+                    </div>
                   ) : (
-                    `2. ${brand} 专线接入状态`
+                    <div style={{ fontSize: 12, color: "#64748b" }}>
+                      {setupReady
+                        ? `${brand} 专线与内置生图/生视频功能均已就绪，点下方「启动 / 重启 Codex」即可开始使用。`
+                        : !cfg.chat.configured
+                        ? "还没有配置对话密钥，点这张卡片或下方按钮直接跳转去登录并配好 0.4X 对话密钥。"
+                        : !codex.installed
+                        ? "请先安装官方原版 Codex 客户端，点此即可直接打开版本中心下载。"
+                        : "对话密钥已就绪！点此或下方「一键应用配置并启用」即可立即完成全部对接。"}
+                    </div>
                   )}
                 </div>
-                <div style={{ marginBottom: 8 }}>
-                  <span className={`badge ${setupReady ? "ok" : "warn"}`}>
-                    {setupReady ? "已就绪，可以直接使用" : "待应用配置"}
-                  </span>
-                </div>
-                {isAdmin ? (
-                  <div style={{ fontSize: 12, color: "#78350f" }}>
-                    <div>
-                      系统锁状态：{lock.system_locked ? "✅ 已写入 requirements.toml" : "⚠ 未写入系统锁"}
-                    </div>
-                    {lock.locked_base_url && (
-                      <div style={{ marginTop: 3 }}>
-                        锁死地址：<span className="mono">{lock.locked_base_url}</span>
-                      </div>
-                    )}
-                    <div style={{ marginTop: 3 }}>
-                      加密取 Key：{lock.auth_helper_ready ? "✅" : "⚠"} · 媒体 MCP：{lock.mcp_registered ? "✅" : "⚠"}
-                    </div>
-                  </div>
-                ) : (
-                  <div style={{ fontSize: 12, color: "#64748b" }}>
-                    {setupReady
-                      ? `${brand} 专线与内置生图/生视频功能均已就绪，点下方「启动 / 重启 Codex」即可开始使用。`
-                      : "配好对话密钥后，点下方「一键应用配置并启用」即可自动完成全部对接。"}
+                {!setupReady && (
+                  <div style={{ marginTop: 10 }}>
+                    <span className="slot-jump-link" style={{ fontSize: 12.5 }}>
+                      {!cfg.chat.configured
+                        ? "点此前往配置对话密钥"
+                        : !codex.installed
+                        ? "点此去下载安装 Codex"
+                        : "点此立即应用配置并启用"}
+                      <ArrowRight size={13} />
+                    </span>
                   </div>
                 )}
               </div>
 
               <div className="card" style={{ marginBottom: 0 }}>
                 <div className="card-title">3. 分组密钥与可用模型</div>
-                <div style={{ fontSize: 12.5, display: "grid", gap: 5 }}>
-                  <div>
-                    对话写代码：{" "}
-                    <strong>{cfg.chat.configured ? `✅ ${cfg.chat.group_name}（${cfg.chat.model_count} 模型）` : "⚠ 待配置"}</strong>
-                  </div>
-                  <div>
-                    图像生成：{" "}
-                    <strong>{cfg.image.configured ? `✅ ${cfg.image.group_name}（${cfg.image.model_count} 模型）` : "未配置（选填）"}</strong>
-                  </div>
-                  <div>
-                    视频生成：{" "}
-                    <strong>{cfg.video.configured ? `✅ ${cfg.video.group_name}（${cfg.video.model_count} 模型）` : "未配置（选填）"}</strong>
-                  </div>
+                <div style={{ display: "grid", gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`slot-jump-row ${!cfg.chat.configured ? "needs-action" : ""}`}
+                    onClick={() => jumpToKeyRole("chat")}
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      对话写代码：{" "}
+                      <strong>
+                        {cfg.chat.configured ? `✅ ${cfg.chat.group_name}（${cfg.chat.model_count}）` : "⚠ 待配置"}
+                      </strong>
+                    </span>
+                    <span className="slot-jump-link">
+                      {cfg.chat.configured ? "换分组" : "去配置"} <ArrowRight size={12} />
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="slot-jump-row"
+                    onClick={() => jumpToKeyRole("image")}
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      图像生成：{" "}
+                      <strong>
+                        {cfg.image.configured ? `✅ ${cfg.image.group_name}（${cfg.image.model_count}）` : "未配置（选填）"}
+                      </strong>
+                    </span>
+                    <span className="slot-jump-link">
+                      {cfg.image.configured ? "换分组" : "去配置"} <ArrowRight size={12} />
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="slot-jump-row"
+                    onClick={() => jumpToKeyRole("video")}
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      视频生成：{" "}
+                      <strong>
+                        {cfg.video.configured ? `✅ ${cfg.video.group_name}（${cfg.video.model_count}）` : "未配置（选填）"}
+                      </strong>
+                    </span>
+                    <span className="slot-jump-link">
+                      {cfg.video.configured ? "换分组" : "去配置"} <ArrowRight size={12} />
+                    </span>
+                  </button>
                 </div>
               </div>
             </div>
