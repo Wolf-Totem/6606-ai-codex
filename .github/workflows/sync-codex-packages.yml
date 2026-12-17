@@ -35,8 +35,10 @@ jobs:
           WIN_VER_INPUT: ${{ github.event.inputs.windows_version }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path pkg-win | Out-Null
@@ -135,6 +137,24 @@ jobs:
               dl_url = urls[0]
 
           filename = f"Codex-{ver}-windows-x64.msix"
+
+          # 版本未变化时直接复用 R2 上已有的安装包，不重复下载与上传（省流量、省 R2 写入次数）
+          r2_base = (os.environ.get("R2_PUBLIC_URL") or "https://dl.6606.ai").rstrip("/")
+          try:
+              remote = json.loads(urllib.request.urlopen(r2_base + "/codex/codex-manifest.json", timeout=20).read())
+          except Exception:
+              remote = {}
+          for it in remote.get("packages", []):
+              if it.get("platform") == "windows" and it.get("arch") == "amd64" and it.get("version") == ver and "/ChatGPT-x64.msix" in (it.get("url") or "") and it.get("sha256"):
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                      out.write(f"version={ver}\n")
+                      out.write(f"filename={filename}\n")
+                      out.write(f"sha256={it['sha256']}\n")
+                      out.write(f"size_mb={it.get('size_mb', 0)}\n")
+                      out.write("skip_upload=true\n")
+                  print(f"Windows Codex v{ver} is already on R2, skip download & upload.")
+                  raise SystemExit(0)
+
           out_path = os.path.join("pkg-win", filename)
           print("Downloading official Windows MSIX:", filename)
           with urllib.request.urlopen(dl_url, timeout=600) as r, open(out_path, "wb") as f:
@@ -151,19 +171,21 @@ jobs:
                   h.update(chunk)
           digest = h.hexdigest()
 
-          shutil.copy2(out_path, os.path.join("pkg-win", "ChatGPT-x64.msix"))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"version={ver}\n")
               out.write(f"filename={filename}\n")
               out.write(f"sha256={digest}\n")
               out.write(f"size_mb={size_mb}\n")
+              out.write("skip_upload=false\n")
           print(f"Verified Windows MSIX: {filename} ({size_mb} MB, sha256={digest[:12]}...)")
           '@
           $pyScript | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          $msix = Get-ChildItem pkg-win\Codex-*-windows-x64.msix -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $msix) { Write-Host "No new Windows package to upload."; exit 0 }
+
           # 校验微软/OpenAI 官方数字签名
-          $msix = Get-ChildItem pkg-win\Codex-*-windows-x64.msix | Select-Object -First 1
           $sig = Get-AuthenticodeSignature $msix.FullName
           Write-Host "Authenticode Signature Status: $($sig.Status) | Signer: $($sig.SignerCertificate.Subject)"
           if ($sig.Status -ne "Valid") { throw "MSIX digital signature is not valid: $($sig.Status)" }
@@ -173,18 +195,16 @@ jobs:
           aws configure set default.s3.multipart_chunksize 32MB
           aws configure set default.s3.multipart_threshold 64MB
 
-          # 上传带版本号文件 + 最新版别名 ChatGPT-x64.msix 到 R2
-          foreach ($f in @($msix.FullName, (Join-Path (Resolve-Path pkg-win) "ChatGPT-x64.msix"))) {
-            $name = Split-Path -Leaf $f
-            $uploaded = $false
-            for ($attempt = 1; $attempt -le 3; $attempt++) {
-              Write-Host "Uploading $name to s3://$env:R2_BUCKET/codex/$name (attempt $attempt/3) ..."
-              aws s3 cp $f "s3://$env:R2_BUCKET/codex/$name" --endpoint-url $env:R2_ENDPOINT --cache-control "public, max-age=86400"
-              if ($LASTEXITCODE -eq 0) { $uploaded = $true; break }
-              Start-Sleep -Seconds 5
-            }
-            if (-not $uploaded) { throw "Failed to upload $name to R2 after 3 attempts" }
+          # R2 上每个平台只保留 1 份最新安装包（固定文件名覆盖上传），绝不再堆积历史版本
+          $name = "ChatGPT-x64.msix"
+          $uploaded = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            Write-Host "Uploading $($msix.Name) as s3://$env:R2_BUCKET/codex/$name (attempt $attempt/3) ..."
+            aws s3 cp $msix.FullName "s3://$env:R2_BUCKET/codex/$name" --region auto --endpoint-url $env:R2_ENDPOINT --cache-control "public, max-age=300"
+            if ($LASTEXITCODE -eq 0) { $uploaded = $true; break }
+            Start-Sleep -Seconds 5
           }
+          if (-not $uploaded) { throw "Failed to upload $name to R2 after 3 attempts" }
 
   sync-macos:
     runs-on: macos-latest
@@ -203,8 +223,10 @@ jobs:
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
         run: |
           set -euo pipefail
           mkdir -p pkg-mac
@@ -233,13 +255,20 @@ jobs:
           X64_VER="$(get_dmg_version pkg-mac/Codex-amd64.dmg)"
           ARM_FILE="Codex-${ARM_VER}-macos-arm64.dmg"
           X64_FILE="Codex-${X64_VER}-macos-amd64.dmg"
-          cp pkg-mac/Codex-arm64.dmg "pkg-mac/${ARM_FILE}"
-          cp pkg-mac/Codex-amd64.dmg "pkg-mac/${X64_FILE}"
 
-          ARM_SHA="$(shasum -a 256 "pkg-mac/${ARM_FILE}" | awk '{print $1}')"
-          X64_SHA="$(shasum -a 256 "pkg-mac/${X64_FILE}" | awk '{print $1}')"
-          ARM_MB="$(python3 -c "import os; print(round(os.path.getsize('pkg-mac/${ARM_FILE}')/(1024*1024), 1))")"
-          X64_MB="$(python3 -c "import os; print(round(os.path.getsize('pkg-mac/${X64_FILE}')/(1024*1024), 1))")"
+          ARM_SHA="$(shasum -a 256 pkg-mac/Codex-arm64.dmg | awk '{print $1}')"
+          X64_SHA="$(shasum -a 256 pkg-mac/Codex-amd64.dmg | awk '{print $1}')"
+          ARM_MB="$(python3 -c "import os; print(round(os.path.getsize('pkg-mac/Codex-arm64.dmg')/(1024*1024), 1))")"
+          X64_MB="$(python3 -c "import os; print(round(os.path.getsize('pkg-mac/Codex-amd64.dmg')/(1024*1024), 1))")"
+
+          # 已在 R2 上且内容完全一致（sha256 相同）的安装包不再重复上传
+          R2_BASE="${R2_PUBLIC_URL:-https://dl.6606.ai}"
+          curl -fsSL "${R2_BASE%/}/codex/codex-manifest.json" -o remote-manifest.json 2>/dev/null || echo '{"packages":[]}' > remote-manifest.json
+          remote_sha() {
+            python3 -c "import json,sys; a=sys.argv[1]; d=json.load(open('remote-manifest.json',encoding='utf-8')); print(next((i.get('sha256') or '' for i in d.get('packages',[]) if i.get('platform')=='darwin' and i.get('arch')==a and ('/Codex-%s.dmg' % a) in (i.get('url') or '')), ''))" "$1" 2>/dev/null || true
+          }
+          REMOTE_ARM_SHA="$(remote_sha arm64)"
+          REMOTE_X64_SHA="$(remote_sha amd64)"
 
           {
             echo "arm_version=${ARM_VER}"
@@ -256,12 +285,20 @@ jobs:
           aws configure set default.s3.max_concurrent_requests 2
           aws configure set default.s3.multipart_chunksize 32MB
           aws configure set default.s3.multipart_threshold 64MB
-          for f in "pkg-mac/${ARM_FILE}" "pkg-mac/${X64_FILE}" pkg-mac/Codex-arm64.dmg pkg-mac/Codex-amd64.dmg; do
+          # R2 上每个架构只保留 1 份最新安装包（固定文件名覆盖上传），绝不再堆积历史版本
+          TO_UPLOAD=""
+          if [ "$ARM_SHA" != "$REMOTE_ARM_SHA" ]; then TO_UPLOAD="$TO_UPLOAD pkg-mac/Codex-arm64.dmg"; fi
+          if [ "$X64_SHA" != "$REMOTE_X64_SHA" ]; then TO_UPLOAD="$TO_UPLOAD pkg-mac/Codex-amd64.dmg"; fi
+          if [ -z "$TO_UPLOAD" ]; then
+            echo "macOS Codex packages unchanged on R2, skip upload."
+            exit 0
+          fi
+          for f in $TO_UPLOAD; do
             name="$(basename "$f")"
             uploaded=0
             for attempt in 1 2 3; do
               echo "Uploading ${name} to s3://${R2_BUCKET}/codex/${name} (attempt ${attempt}/3) ..."
-              if aws s3 cp "$f" "s3://${R2_BUCKET}/codex/${name}" --endpoint-url "${R2_ENDPOINT}" --cache-control "public, max-age=86400"; then
+              if aws s3 cp "$f" "s3://${R2_BUCKET}/codex/${name}" --region auto --endpoint-url "${R2_ENDPOINT}" --cache-control "public, max-age=300"; then
                 uploaded=1
                 break
               fi
@@ -282,6 +319,7 @@ jobs:
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
@@ -299,7 +337,7 @@ jobs:
           X64_MB: ${{ needs.sync-macos.outputs.x64_size_mb }}
         run: |
           set -euo pipefail
-          aws s3 cp "s3://${R2_BUCKET}/codex/codex-manifest.json" codex-manifest.json --endpoint-url "${R2_ENDPOINT}" 2>/dev/null || echo '{"updated_at":"","packages":[]}' > codex-manifest.json
+          aws s3 cp "s3://${R2_BUCKET}/codex/codex-manifest.json" codex-manifest.json --region auto --endpoint-url "${R2_ENDPOINT}" 2>/dev/null || echo '{"updated_at":"","packages":[]}' > codex-manifest.json
 
           python3 - <<'PY'
           import json, os, time
@@ -314,61 +352,75 @@ jobs:
           fallback_prefix = "https://www.6606.ai/downloads/codex"
           now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
 
-          existing = [it for it in data.get("packages", []) if "github.com" not in (it.get("url") or "")]
-
-          def ver_key(v):
-              parts = []
-              for p in str(v or "").lstrip("vV").split("."):
-                  try:
-                      parts.append(int(p))
-                  except Exception:
-                      parts.append(0)
-              return tuple(parts)
+          # 每个平台/架构只保留 1 个最新版本：R2 上只存固定文件名的最新包，老版本不再保留
+          alias = {("windows", "amd64"): "ChatGPT-x64.msix", ("darwin", "arm64"): "Codex-arm64.dmg", ("darwin", "amd64"): "Codex-amd64.dmg"}
+          current = {}
+          for it in data.get("packages", []):
+              k = (it.get("platform"), it.get("arch"))
+              if k in alias and ("/" + alias[k]) in (it.get("url") or "") and k not in current:
+                  current[k] = it
 
           def upsert(ver, platform, arch, fn, sha, mb, notes):
-              if not ver or not fn:
+              if not ver or not fn or not sha:
                   return
-              filtered = [it for it in existing if not (it.get("platform") == platform and it.get("arch") == arch and it.get("version") == ver)]
-              filtered.append({
+              a = alias[(platform, arch)]
+              current[(platform, arch)] = {
                   "version": ver,
                   "platform": platform,
                   "arch": arch,
                   "filename": fn,
-                  "url": f"{url_prefix}/{fn}",
-                  "fallback_url": f"{fallback_prefix}/{fn}",
+                  "url": f"{url_prefix}/{a}?v={ver}",
+                  "fallback_url": f"{fallback_prefix}/{a}",
                   "sha256": sha,
                   "size_mb": float(mb or 0),
                   "released_at": now,
                   "notes": notes,
-                  "is_latest": False,
+                  "is_latest": True,
                   "source_tag": "R2 加速镜像",
-              })
-              # 按平台/架构分组，每组按真实版本号从高到低排序，始终保证最高版本排第 1 且 is_latest=True
-              by_group = {}
-              for it in filtered:
-                  k = (it.get("platform"), it.get("arch"))
-                  by_group.setdefault(k, []).append(it)
-              kept = []
-              for k in sorted(by_group.keys()):
-                  items = sorted(by_group[k], key=lambda x: ver_key(x.get("version")), reverse=True)[:5]
-                  for idx, item in enumerate(items):
-                      item["is_latest"] = (idx == 0)
-                  kept.extend(items)
-              existing[:] = kept
+              }
 
           upsert(os.environ["WIN_VER"], "windows", "amd64", os.environ["WIN_FILE"], os.environ["WIN_SHA"], os.environ["WIN_MB"], "Windows x64 微软商店官方签名原版离线包（优先 R2 下载，失败自动切服务器）")
           upsert(os.environ["ARM_VER"], "darwin", "arm64", os.environ["ARM_FILE"], os.environ["ARM_SHA"], os.environ["ARM_MB"], "Apple Silicon (M1/M2/M3/M4) 官方原版安装包（优先 R2 下载，失败自动切服务器）")
           upsert(os.environ["X64_VER"], "darwin", "amd64", os.environ["X64_FILE"], os.environ["X64_SHA"], os.environ["X64_MB"], "Intel Mac 官方原版安装包（优先 R2 下载，失败自动切服务器）")
 
           data["updated_at"] = now
-          data["packages"] = existing
+          data["packages"] = [current[k] for k in sorted(current.keys())]
           with open("codex-manifest.json", "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False, indent=2)
           print(json.dumps(data, ensure_ascii=False, indent=2))
           PY
 
           aws s3 cp codex-manifest.json "s3://${R2_BUCKET}/codex/codex-manifest.json" \
+            --region auto \
             --endpoint-url "${R2_ENDPOINT}" \
             --content-type "application/json; charset=utf-8" \
             --cache-control "no-cache, max-age=60"
           echo "Manifest uploaded to R2 successfully!"
+
+      - name: Prune old Codex packages on R2 (keep only latest 1 per platform)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          KEEP="ChatGPT-x64.msix Codex-arm64.dmg Codex-amd64.dmg codex-manifest.json"
+          # 安全闸：3 个最新安装包必须都已在 R2 上，才允许清理，避免同步失败时误删导致用户无包可下
+          for k in ChatGPT-x64.msix Codex-arm64.dmg Codex-amd64.dmg; do
+            if ! aws s3api head-object --bucket "${R2_BUCKET}" --key "codex/${k}" --region auto --endpoint-url "${R2_ENDPOINT}" >/dev/null 2>&1; then
+              echo "Safety gate: codex/${k} not found on R2, skip pruning."
+              exit 0
+            fi
+          done
+          aws s3 ls "s3://${R2_BUCKET}/codex/" --region auto --endpoint-url "${R2_ENDPOINT}" | awk '{print $4}' | while read -r name; do
+            [ -n "$name" ] || continue
+            case " $KEEP " in
+              *" $name "*) echo "Keep:   codex/${name}" ;;
+              *)
+                echo "Delete: codex/${name}"
+                aws s3 rm "s3://${R2_BUCKET}/codex/${name}" --region auto --endpoint-url "${R2_ENDPOINT}"
+                ;;
+            esac
+          done
