@@ -51,6 +51,8 @@ type App struct {
 	capMu            sync.RWMutex
 	turnstileCheck   bool
 	browserAuthReady bool
+	cloudDefaults    *api6606.ClientDefaults
+	cloudUpdatedAt   string
 
 	browserAuthMu  sync.Mutex
 	browserAuthSrv *http.Server
@@ -253,7 +255,8 @@ func (a *App) applyAgentDiscovery(ctx context.Context, prof config.RuntimeProfil
 		if len(statusInfo.Routes) > 0 {
 			prof.Routes = statusInfo.Routes
 		}
-		a.setSiteAuthCapabilities(statusInfo.TurnstileCheck, api6606.CheckBrowserAuthReady(ctx, prof.SiteURL))
+		_, browserReady := a.fetchAndSyncCloudConfig(ctx, prof.SiteURL)
+		a.setSiteAuthCapabilities(statusInfo.TurnstileCheck, browserReady)
 		a.agentInitError = ""
 	} else if err != nil {
 		a.agentInitError = "已读取站点域名，但自动拉取站点信息失败（可检查网络后点「刷新状态」）：" + err.Error()
@@ -320,12 +323,124 @@ func (a *App) getSiteAuthCapabilities() (turnstileCheck, browserAuthReady bool) 
 	return
 }
 
+func (a *App) setCloudClientConfig(cc *api6606.CloudClientConfig) {
+	if cc == nil {
+		return
+	}
+	cp := cc.Defaults
+	a.capMu.Lock()
+	a.cloudDefaults = &cp
+	a.cloudUpdatedAt = strings.TrimSpace(cc.UpdatedAt)
+	if cc.AuthReady {
+		a.browserAuthReady = true
+	}
+	a.capMu.Unlock()
+}
+
+func (a *App) getCloudDefaults() *api6606.ClientDefaults {
+	a.capMu.RLock()
+	defer a.capMu.RUnlock()
+	if a.cloudDefaults == nil {
+		return nil
+	}
+	cp := *a.cloudDefaults
+	return &cp
+}
+
+// applyCloudDefaultsToConfig 将站点云端下发的默认模型与生图/生视频偏好同步到本地配置，
+// 仅在用户尚未手动自定义过对应分区时生效，绝不覆盖用户已经改过的设置。
+func applyCloudDefaultsToConfig(cfg *config.AppConfig, cc *api6606.CloudClientConfig) bool {
+	if cfg == nil || cc == nil {
+		return false
+	}
+	d := cc.Defaults
+	changed := false
+	if !cfg.UserCustomizedBasic {
+		if d.DefaultChatModel != "" && cfg.DefaultChatModel != d.DefaultChatModel {
+			cfg.DefaultChatModel = d.DefaultChatModel
+			changed = true
+		}
+		if d.DefaultReasoning != "" && cfg.DefaultReasoning != d.DefaultReasoning {
+			cfg.DefaultReasoning = d.DefaultReasoning
+			changed = true
+		}
+	}
+	if !cfg.UserCustomizedMedia {
+		wantImgMode := config.MediaModeDefault
+		if d.ImageAskBeforeGen {
+			wantImgMode = config.MediaModeAsk
+		}
+		if cfg.Media.ImageMode != wantImgMode {
+			cfg.Media.ImageMode = wantImgMode
+			changed = true
+		}
+		wantVidMode := config.MediaModeDefault
+		if d.VideoAskBeforeGen {
+			wantVidMode = config.MediaModeAsk
+		}
+		if cfg.Media.VideoMode != wantVidMode {
+			cfg.Media.VideoMode = wantVidMode
+			changed = true
+		}
+		if d.DefaultImageModel != "" && cfg.Media.DefaultImageModel != d.DefaultImageModel {
+			cfg.Media.DefaultImageModel = d.DefaultImageModel
+			changed = true
+		}
+		if d.DefaultVideoModel != "" && cfg.Media.DefaultVideoModel != d.DefaultVideoModel {
+			cfg.Media.DefaultVideoModel = d.DefaultVideoModel
+			changed = true
+		}
+		if d.DefaultImageAspect != "" && cfg.Media.DefaultImageSize != d.DefaultImageAspect {
+			cfg.Media.DefaultImageSize = d.DefaultImageAspect
+			changed = true
+		}
+		if d.DefaultImageSize != "" && cfg.Media.DefaultImageQuality != d.DefaultImageSize {
+			cfg.Media.DefaultImageQuality = d.DefaultImageSize
+			changed = true
+		}
+		if d.DefaultVideoAspect != "" && cfg.Media.DefaultVideoAspect != d.DefaultVideoAspect {
+			cfg.Media.DefaultVideoAspect = d.DefaultVideoAspect
+			changed = true
+		}
+		if d.DefaultVideoRes != "" && cfg.Media.DefaultVideoRes != d.DefaultVideoRes {
+			cfg.Media.DefaultVideoRes = d.DefaultVideoRes
+			changed = true
+		}
+		if d.DefaultVideoDuration > 0 && cfg.Media.DefaultVideoSeconds != d.DefaultVideoDuration {
+			cfg.Media.DefaultVideoSeconds = d.DefaultVideoDuration
+			changed = true
+		}
+	}
+	syncedTag := strings.TrimSpace(cc.UpdatedAt)
+	if syncedTag == "" {
+		syncedTag = "synced"
+	}
+	if cfg.CloudDefaultsSyncedAt != syncedTag {
+		cfg.CloudDefaultsSyncedAt = syncedTag
+		changed = true
+	}
+	return changed
+}
+
+// fetchAndSyncCloudConfig 优先拉取站点 /api/codex-client/config（云端下发默认分组与偏好）；
+// 若站点尚未升级此接口，则静默降级探测 /api/codex-client/auth-ready。
+func (a *App) fetchAndSyncCloudConfig(ctx context.Context, siteURL string) (*api6606.CloudClientConfig, bool) {
+	if cc, err := api6606.FetchCloudClientConfig(ctx, siteURL); err == nil && cc != nil {
+		a.setCloudClientConfig(cc)
+		if cfg, lerr := config.Load(); lerr == nil && applyCloudDefaultsToConfig(cfg, cc) {
+			_ = config.Save(cfg)
+		}
+		return cc, cc.AuthReady
+	}
+	return nil, api6606.CheckBrowserAuthReady(ctx, siteURL)
+}
+
 func (a *App) syncSiteAuthCapabilities(ctx context.Context, siteURL string) {
 	var turnstileOn bool
 	if st, err := api6606.FetchSiteStatus(ctx, siteURL); err == nil && st != nil {
 		turnstileOn = st.TurnstileCheck
 	}
-	browserReady := api6606.CheckBrowserAuthReady(ctx, siteURL)
+	_, browserReady := a.fetchAndSyncCloudConfig(ctx, siteURL)
 	a.setSiteAuthCapabilities(turnstileOn, browserReady)
 	if a.ctx != nil {
 		wailsRuntime.EventsEmit(a.ctx, "site:profile-updated", a.GetDashboard())
@@ -333,18 +448,19 @@ func (a *App) syncSiteAuthCapabilities(ctx context.Context, siteURL string) {
 }
 
 type DashboardState struct {
-	Site             SiteView              `json:"site"`
-	Config           *config.AppConfig     `json:"config"`
-	Codex            installer.CodexStatus `json:"codex"`
-	Lock             lockpolicy.LockStatus `json:"lock"`
-	SetupReady       bool                  `json:"setup_ready"`
-	LoggedIn         bool                  `json:"logged_in"`
-	HasSavedAccount  bool                  `json:"has_saved_account"`
-	IsRoot           bool                  `json:"is_root"`
-	UserRole         int                   `json:"user_role"`
-	AutoStartEnabled bool                  `json:"auto_start_enabled"`
-	AppVersion       string                `json:"app_version"`
-	Platform         string                `json:"platform"`
+	Site             SiteView                `json:"site"`
+	Config           *config.AppConfig       `json:"config"`
+	CloudDefaults    *api6606.ClientDefaults `json:"cloud_defaults,omitempty"`
+	Codex            installer.CodexStatus   `json:"codex"`
+	Lock             lockpolicy.LockStatus   `json:"lock"`
+	SetupReady       bool                    `json:"setup_ready"`
+	LoggedIn         bool                    `json:"logged_in"`
+	HasSavedAccount  bool                    `json:"has_saved_account"`
+	IsRoot           bool                    `json:"is_root"`
+	UserRole         int                     `json:"user_role"`
+	AutoStartEnabled bool                    `json:"auto_start_enabled"`
+	AppVersion       string                  `json:"app_version"`
+	Platform         string                  `json:"platform"`
 }
 
 type ActionResult struct {
@@ -356,12 +472,27 @@ type ActionResult struct {
 }
 
 type AutoLoginResult struct {
-	LoggedIn     bool                `json:"logged_in"`
-	AutoRestored bool                `json:"auto_restored"`
-	RestoredKeys []string            `json:"restored_keys,omitempty"`
-	Message      string              `json:"message,omitempty"`
-	Groups       []api6606.GroupItem `json:"groups,omitempty"`
-	Dashboard    DashboardState      `json:"dashboard"`
+	LoggedIn         bool                `json:"logged_in"`
+	AutoRestored     bool                `json:"auto_restored"`
+	RestoredKeys     []string            `json:"restored_keys,omitempty"`
+	Message          string              `json:"message,omitempty"`
+	NeedRestartCodex bool                `json:"need_restart_codex,omitempty"`
+	RestartReason    string              `json:"restart_reason,omitempty"`
+	Groups           []api6606.GroupItem `json:"groups,omitempty"`
+	Dashboard        DashboardState      `json:"dashboard"`
+}
+
+type AutoProvisionResult struct {
+	Success          bool                `json:"success"`
+	Provisioned      []string            `json:"provisioned,omitempty"`
+	Skipped          []string            `json:"skipped,omitempty"`
+	Warnings         []string            `json:"warnings,omitempty"`
+	UsedCloudConfig  bool                `json:"used_cloud_config"`
+	Message          string              `json:"message"`
+	NeedRestartCodex bool                `json:"need_restart_codex,omitempty"`
+	RestartReason    string              `json:"restart_reason,omitempty"`
+	Groups           []api6606.GroupItem `json:"groups,omitempty"`
+	Dashboard        DashboardState      `json:"dashboard"`
 }
 
 func (a *App) isAdminPrivileged() bool {
@@ -427,6 +558,7 @@ func (a *App) GetDashboard() DashboardState {
 			Routes:           prof.Routes,
 		},
 		Config:           &viewCfg,
+		CloudDefaults:    a.getCloudDefaults(),
 		Codex:            codexSt,
 		Lock:             viewLock,
 		SetupReady:       setupReady,
@@ -496,10 +628,12 @@ func (a *App) ConfigureAgentDomain(domain string) (*ActionResult, error) {
 func (a *App) ReloadAgentSite() *ActionResult {
 	if a.edition == config.EditionAgent {
 		a.loadAndSyncAgentProfile(a.bgCtx())
+	} else {
+		a.syncSiteAuthCapabilities(a.bgCtx(), config.GetActiveProfile().SiteURL)
 	}
 	return &ActionResult{
 		Success:   true,
-		Message:   "已重新同步站点信息与状态。",
+		Message:   "已重新同步站点信息、云端默认配置与状态。",
 		Dashboard: a.GetDashboard(),
 	}
 }
@@ -603,6 +737,105 @@ func (a *App) restoreMissingRoleKeysFromAccount(ctx context.Context) []string {
 	return restored
 }
 
+// autoProvisionMissingKeysInternal 登录完成后按云端下发默认分组（未下发时按智能打分兜底）
+// 自动为「尚未配置」的对话/生图/视频角色创建或复用分组密钥；已经配置好的角色绝不覆盖，用户手动改下拉框才会改！
+func (a *App) autoProvisionMissingKeysInternal(ctx context.Context, createOptionalMedia bool) (*AutoProvisionResult, error) {
+	if a.client == nil || a.client.User == nil || a.client.User.ID <= 0 {
+		return nil, errors.New("请先登录账号")
+	}
+
+	_, _ = a.fetchAndSyncCloudConfig(ctx, a.client.SiteURL)
+	cloudDefaults := a.getCloudDefaults()
+
+	groups, err := a.client.GetUserGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	cfg, _ := config.Load()
+	syncRolePresence(cfg)
+
+	res := &AutoProvisionResult{
+		Success:     true,
+		Provisioned: make([]string, 0, 3),
+		Skipped:     make([]string, 0, 3),
+		Warnings:    make([]string, 0, 3),
+		Groups:      groups,
+	}
+
+	autoProvisionOn := cloudDefaults == nil || cloudDefaults.AutoProvisionOnLogin
+	if !autoProvisionOn {
+		restored := a.restoreMissingRoleKeysFromAccount(ctx)
+		res.Provisioned = append(res.Provisioned, restored...)
+		res.Dashboard = a.GetDashboard()
+		if len(restored) > 0 {
+			res.Message = "已按站点设置跳过自动新建，仅找回已有密钥：" + strings.Join(restored, "、") + "。"
+		} else {
+			res.Message = fmt.Sprintf("已加载 %d 个可用分组（站点关闭了登录后自动建密，可在下方下拉框随时选择分组自动保存）。", len(groups))
+		}
+		return res, nil
+	}
+
+	roles := []config.KeyRole{config.RoleChat}
+	if createOptionalMedia {
+		roles = append(roles, config.RoleImage, config.RoleVideo)
+	}
+
+	for _, role := range roles {
+		slot := roleSlotPtr(cfg, role)
+		if slot.Configured {
+			res.Skipped = append(res.Skipped, fmt.Sprintf("%s（保持现有：%s）", roleLabelCN(role), slot.GroupName))
+			continue
+		}
+		targetGroup, fromCloud := api6606.PickBestGroupForRole(groups, string(role), cloudDefaults)
+		if targetGroup == "" {
+			continue
+		}
+		tokenName := defaultTokenName(role)
+		fullKey, _, terr := a.client.EnsureGroupToken(ctx, targetGroup, tokenName)
+		if terr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s（%s）自动创建密钥未完成：%v", roleLabelCN(role), targetGroup, terr))
+			continue
+		}
+		storeRes, serr := a.verifyAndStoreKey(role, fullKey, targetGroup, tokenName)
+		if serr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s（%s）模型核验未通过：%v", roleLabelCN(role), targetGroup, serr))
+			continue
+		}
+		if fromCloud {
+			res.UsedCloudConfig = true
+		}
+		res.Provisioned = append(res.Provisioned, fmt.Sprintf("%s（%s）", roleLabelCN(role), targetGroup))
+		if storeRes != nil && storeRes.NeedRestartCodex {
+			res.NeedRestartCodex = true
+			res.RestartReason = storeRes.RestartReason
+		}
+	}
+
+	res.Dashboard = a.GetDashboard()
+	switch {
+	case len(res.Provisioned) > 0:
+		sourceTag := ""
+		if res.UsedCloudConfig {
+			sourceTag = "（按站点云端推荐分组）"
+		}
+		res.Message = fmt.Sprintf("已自动同步并保存 %s 密钥%s！以后仅在你修改下拉分组时才会自动更新。", strings.Join(res.Provisioned, "、"), sourceTag)
+		if len(res.Warnings) > 0 {
+			res.Message += " 另有 " + strconv.Itoa(len(res.Warnings)) + " 项未自动匹配，可在下方按需手动选分组。"
+		}
+	case len(res.Skipped) > 0:
+		res.Message = fmt.Sprintf("已加载 %d 个可用分组，原有分组密钥保持不变（如需更换直接切换下拉分组即自动生效）。", len(groups))
+	default:
+		res.Message = fmt.Sprintf("已加载 %d 个可用分组，请直接选择下方分组下拉框即可自动创建并保存密钥。", len(groups))
+	}
+	return res, nil
+}
+
+// AutoProvisionMissingKeys 供前端登录完成后调用：按云端下发配置自动补齐未配置的对话/生图/视频密钥，已配好的保持不动。
+func (a *App) AutoProvisionMissingKeys() (*AutoProvisionResult, error) {
+	return a.autoProvisionMissingKeysInternal(a.bgCtx(), true)
+}
+
 func (a *App) Login6606(username, password string) (*api6606.LoginResult, error) {
 	if a.edition == config.EditionAgent && !config.GetActiveProfile().AgentConfigured {
 		return nil, errors.New("请先在程序同目录的 site.json 中填写站点域名")
@@ -622,7 +855,6 @@ func (a *App) Login6606(username, password string) (*api6606.LoginResult, error)
 	cfg.UserID = res.User.ID
 	_ = config.Save(cfg)
 	a.persistAccountLogin(cfg, res.User, password)
-	_ = a.restoreMissingRoleKeysFromAccount(a.bgCtx())
 	return res, nil
 }
 
@@ -638,7 +870,6 @@ func (a *App) Verify2FA6606(code string) (*api6606.LoginResult, error) {
 	cfg.UserID = res.User.ID
 	_ = config.Save(cfg)
 	a.persistAccountLogin(cfg, res.User, pw)
-	_ = a.restoreMissingRoleKeysFromAccount(a.bgCtx())
 	return res, nil
 }
 
@@ -656,7 +887,6 @@ func (a *App) LoginWithAccessToken(userID int, accessToken string) (*api6606.Log
 	cfg.UserID = user.ID
 	_ = config.Save(cfg)
 	a.persistAccountLogin(cfg, *user, "")
-	_ = a.restoreMissingRoleKeysFromAccount(a.bgCtx())
 	return &api6606.LoginResult{User: *user}, nil
 }
 
@@ -671,8 +901,8 @@ func (a *App) StartBrowserAuth() (*ActionResult, error) {
 		siteBase = config.SiteURL
 	}
 
-	// 点击时实时探测站点是否已上线 /codex-auth 一键回传页（避免站点刚升级上线时桌面端仍用旧缓存）
-	ready := api6606.CheckBrowserAuthReady(a.bgCtx(), siteBase)
+	// 点击时实时探测站点云端配置与 /codex-auth 一键回传页（避免站点刚升级上线时桌面端仍用旧缓存）
+	_, ready := a.fetchAndSyncCloudConfig(a.bgCtx(), siteBase)
 	a.capMu.Lock()
 	a.browserAuthReady = ready
 	a.capMu.Unlock()
@@ -739,13 +969,34 @@ func (a *App) StartBrowserAuth() (*ActionResult, error) {
 			return
 		}
 
-		groups, _ := a.client.GetUserGroups(context.Background())
+		provRes, perr := a.autoProvisionMissingKeysInternal(context.Background(), true)
+		var groups []api6606.GroupItem
+		var restoredKeys []string
+		needRestart := false
+		restartReason := ""
+		msg := fmt.Sprintf("网页一键授权登录成功！欢迎 %s，已加密记住登录态。", loginRes.User.Username)
+		if perr == nil && provRes != nil {
+			groups = provRes.Groups
+			restoredKeys = provRes.Provisioned
+			needRestart = provRes.NeedRestartCodex
+			restartReason = provRes.RestartReason
+			if len(provRes.Provisioned) > 0 {
+				msg = fmt.Sprintf("网页一键授权登录成功！欢迎 %s，已自动同步并创建分组密钥：%s。", loginRes.User.Username, strings.Join(provRes.Provisioned, "、"))
+			} else {
+				msg = fmt.Sprintf("网页一键授权登录成功！欢迎 %s，已加载 %d 个可用分组（已有密钥保持不变）。", loginRes.User.Username, len(groups))
+			}
+		} else {
+			groups, _ = a.client.GetUserGroups(context.Background())
+		}
 		payload := AutoLoginResult{
-			LoggedIn:     true,
-			AutoRestored: true,
-			Message:      fmt.Sprintf("网页一键授权登录成功！欢迎 %s，已加密记住登录态并加载 %d 个可用分组。", loginRes.User.Username, len(groups)),
-			Groups:       groups,
-			Dashboard:    a.GetDashboard(),
+			LoggedIn:         true,
+			AutoRestored:     true,
+			RestoredKeys:     restoredKeys,
+			Message:          msg,
+			NeedRestartCodex: needRestart,
+			RestartReason:    restartReason,
+			Groups:           groups,
+			Dashboard:        a.GetDashboard(),
 		}
 		if a.ctx != nil {
 			wailsRuntime.EventsEmit(a.ctx, "auth:browser-done", payload)
@@ -842,22 +1093,39 @@ func (a *App) TryAutoLogin() AutoLoginResult {
 	cfg.UserID = loggedUser.ID
 	_ = config.Save(cfg)
 	a.persistAccountLogin(cfg, *loggedUser, cred.Password)
-	restored := a.restoreMissingRoleKeysFromAccount(ctx)
-	groups, _ := a.client.GetUserGroups(ctx)
+	syncRolePresence(cfg)
+	var restored []string
+	var groups []api6606.GroupItem
+	needRestart := false
+	restartReason := ""
+	if !cfg.Chat.Configured {
+		if provRes, perr := a.autoProvisionMissingKeysInternal(ctx, true); perr == nil && provRes != nil {
+			restored = provRes.Provisioned
+			groups = provRes.Groups
+			needRestart = provRes.NeedRestartCodex
+			restartReason = provRes.RestartReason
+		}
+	}
+	if len(groups) == 0 {
+		_, _ = a.fetchAndSyncCloudConfig(ctx, a.client.SiteURL)
+		groups, _ = a.client.GetUserGroups(ctx)
+	}
 
 	msg := fmt.Sprintf("已自动登录账号 %s，并加载了 %d 个可用分组", loggedUser.Username, len(groups))
 	if len(restored) > 0 {
-		msg += "（同时自动找回已绑密钥：" + strings.Join(restored, "、") + "）"
+		msg += "（已自动同步创建分组密钥：" + strings.Join(restored, "、") + "）"
 	}
 	msg += "。"
 
 	return AutoLoginResult{
-		LoggedIn:     true,
-		AutoRestored: true,
-		RestoredKeys: restored,
-		Message:      msg,
-		Groups:       groups,
-		Dashboard:    a.GetDashboard(),
+		LoggedIn:         true,
+		AutoRestored:     true,
+		RestoredKeys:     restored,
+		Message:          msg,
+		NeedRestartCodex: needRestart,
+		RestartReason:    restartReason,
+		Groups:           groups,
+		Dashboard:        a.GetDashboard(),
 	}
 }
 
@@ -1348,6 +1616,7 @@ type UninstallActionResult struct {
 func (a *App) SaveMediaPreferences(media config.MediaSettings) (*ActionResult, error) {
 	cfg, _ := config.Load()
 	cfg.Media = media
+	cfg.UserCustomizedMedia = true
 	cfg.Normalize()
 	if err := config.Save(cfg); err != nil {
 		return nil, err
@@ -1428,6 +1697,7 @@ func (a *App) SaveBasicSettings(defaultChatModel, defaultReasoning string, autoS
 	cfg.DefaultChatModel = strings.TrimSpace(defaultChatModel)
 	cfg.DefaultReasoning = strings.TrimSpace(defaultReasoning)
 	cfg.AutoSyncModels = autoSync
+	cfg.UserCustomizedBasic = true
 	if err := config.Save(cfg); err != nil {
 		return nil, err
 	}

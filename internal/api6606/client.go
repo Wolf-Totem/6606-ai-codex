@@ -67,6 +67,33 @@ type TokenRecord struct {
 	ExpiredTime    int64  `json:"expired_time"`
 }
 
+// ClientDefaults 对应站点 /api/codex-client/config 云端下发的默认分组、自动建密开关及默认生图/生视频偏好。
+type ClientDefaults struct {
+	ChatGroup            string `json:"chat_group"`
+	ImageGroup           string `json:"image_group"`
+	VideoGroup           string `json:"video_group"`
+	AutoProvisionOnLogin bool   `json:"auto_provision_on_login"`
+	DefaultChatModel     string `json:"default_chat_model"`
+	DefaultReasoning     string `json:"default_reasoning"`
+	ImageAskBeforeGen    bool   `json:"image_ask_before_gen"`
+	VideoAskBeforeGen    bool   `json:"video_ask_before_gen"`
+	DefaultImageModel    string `json:"default_image_model"`
+	DefaultVideoModel    string `json:"default_video_model"`
+	DefaultImageAspect   string `json:"default_image_aspect"`
+	DefaultImageSize     string `json:"default_image_size"`
+	DefaultVideoAspect   string `json:"default_video_aspect"`
+	DefaultVideoRes      string `json:"default_video_resolution"`
+	DefaultVideoDuration int    `json:"default_video_duration"`
+}
+
+// CloudClientConfig 是站点 /api/codex-client/config 的完整公开响应。
+type CloudClientConfig struct {
+	UpdatedAt string         `json:"updated_at"`
+	Defaults  ClientDefaults `json:"defaults"`
+	AuthReady bool           `json:"auth_ready"`
+	AuthPath  string         `json:"auth_path"`
+}
+
 type Client struct {
 	SiteURL     string
 	HTTP        *http.Client
@@ -459,6 +486,181 @@ func CheckBrowserAuthReady(ctx context.Context, siteURL string) bool {
 	return parsed.Supported
 }
 
+// FetchCloudClientConfig 从站点拉取云端下发的默认配置（/api/codex-client/config），
+// 包括默认对话/生图/视频分组、登录后是否自动创建密钥、以及默认模型与多媒体偏好。
+func FetchCloudClientConfig(ctx context.Context, siteURL string) (*CloudClientConfig, error) {
+	base := strings.TrimRight(strings.TrimSpace(siteURL), "/")
+	if base == "" {
+		return nil, errors.New("站点域名不能为空")
+	}
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tctx, http.MethodGet, base+"/api/codex-client/config", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "CodexManager/1.0")
+	req.Header.Set("Accept", "application/json")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("云端配置接口返回 HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return nil, err
+	}
+	var parsed CloudClientConfig
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	// 简单识别有效响应（避免旧站返回 SPA index.html 或错误 JSON 时误当成有效配置）
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' || (!bytes.Contains(trimmed, []byte(`"defaults"`)) && !bytes.Contains(trimmed, []byte(`"auth_ready"`))) {
+		return nil, errors.New("站点暂未提供云端默认配置接口")
+	}
+	parsed.Defaults.ChatGroup = strings.TrimSpace(parsed.Defaults.ChatGroup)
+	parsed.Defaults.ImageGroup = strings.TrimSpace(parsed.Defaults.ImageGroup)
+	parsed.Defaults.VideoGroup = strings.TrimSpace(parsed.Defaults.VideoGroup)
+	parsed.Defaults.DefaultChatModel = strings.TrimSpace(parsed.Defaults.DefaultChatModel)
+	parsed.Defaults.DefaultReasoning = strings.TrimSpace(parsed.Defaults.DefaultReasoning)
+	parsed.Defaults.DefaultImageModel = strings.TrimSpace(parsed.Defaults.DefaultImageModel)
+	parsed.Defaults.DefaultVideoModel = strings.TrimSpace(parsed.Defaults.DefaultVideoModel)
+	parsed.Defaults.DefaultImageAspect = strings.TrimSpace(parsed.Defaults.DefaultImageAspect)
+	parsed.Defaults.DefaultImageSize = strings.TrimSpace(parsed.Defaults.DefaultImageSize)
+	parsed.Defaults.DefaultVideoAspect = strings.TrimSpace(parsed.Defaults.DefaultVideoAspect)
+	parsed.Defaults.DefaultVideoRes = strings.TrimSpace(parsed.Defaults.DefaultVideoRes)
+	return &parsed, nil
+}
+
+// IsSpecialtyTextGroup 识别单用途/小众专用分组（如自研、翻译、嵌入、语音、OCR、重排、图片、视频等），
+// 防止客户端在兜底推荐主对话/写代码分组时误选只有一个小模型的分组。
+func IsSpecialtyTextGroup(name, desc string) bool {
+	combined := strings.ToLower(strings.TrimSpace(name) + " " + strings.TrimSpace(desc))
+	if combined == "" {
+		return false
+	}
+	specialtyKeywords := []string{
+		"自研", "翻译", "translate", "嵌入", "embedding", "embed", "向量", "vector",
+		"语音", "tts", "asr", "audio", "whisper", "ocr", "rerank", "重排",
+		"审核", "moderation", "图片", "生图", "绘图", "画图", "图像", "image",
+		"视频", "video", "音乐", "music", "suno",
+	}
+	for _, kw := range specialtyKeywords {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// PickBestGroupForRole 按「云端下发优先 -> 本地智能打分兜底」为 chat/image/video 挑选最合适的分组。
+// 当 image/video 既未配置云端默认也找不到对应媒体分组时返回空字符串，避免错误绑定普通对话分组。
+func PickBestGroupForRole(groups []GroupItem, role string, defaults *ClientDefaults) (groupName string, fromCloud bool) {
+	if len(groups) == 0 {
+		return "", false
+	}
+	matchGroup := func(want string) (string, bool) {
+		w := strings.TrimSpace(want)
+		if w == "" {
+			return "", false
+		}
+		for _, g := range groups {
+			if g.Name == w {
+				return g.Name, true
+			}
+		}
+		for _, g := range groups {
+			if strings.EqualFold(strings.TrimSpace(g.Name), w) {
+				return g.Name, true
+			}
+		}
+		return "", false
+	}
+
+	if defaults != nil {
+		var want string
+		switch role {
+		case "chat":
+			want = defaults.ChatGroup
+		case "image":
+			want = defaults.ImageGroup
+		case "video":
+			want = defaults.VideoGroup
+		}
+		if name, ok := matchGroup(want); ok {
+			return name, true
+		}
+	}
+
+	switch role {
+	case "image":
+		imageKws := []string{"图片", "生图", "绘图", "画图", "图像", "image", "flux", "banana", "midjourney"}
+		for _, g := range groups {
+			low := strings.ToLower(g.Name + " " + g.Desc)
+			if strings.Contains(low, "视频") || strings.Contains(low, "video") {
+				continue
+			}
+			for _, kw := range imageKws {
+				if strings.Contains(low, kw) {
+					return g.Name, false
+				}
+			}
+		}
+		return "", false
+
+	case "video":
+		videoKws := []string{"视频", "video", "sora", "veo", "kling", "可灵", "seedance", "即梦", "jimeng", "runway"}
+		for _, g := range groups {
+			low := strings.ToLower(g.Name + " " + g.Desc)
+			for _, kw := range videoKws {
+				if strings.Contains(low, kw) {
+					return g.Name, false
+				}
+			}
+		}
+		return "", false
+
+	default: // chat
+		codingKws := []string{"codex", "编程", "代码", "code", "openai", "gpt", "综合", "通用", "特惠", "官", "default", "默认"}
+		bestIdx := -1
+		bestScore := -10000
+		for i, g := range groups {
+			score := 0
+			low := strings.ToLower(g.Name + " " + g.Desc)
+			if g.BillingCurrency == "media" {
+				score -= 200
+			}
+			if IsSpecialtyTextGroup(g.Name, g.Desc) {
+				score -= 120
+			}
+			if g.RecommendedChat {
+				score += 60
+			}
+			if g.HasNumericRatio && g.RatioNum >= 0.35 && g.RatioNum <= 0.60 {
+				score += 20
+			}
+			for _, kw := range codingKws {
+				if strings.Contains(low, kw) {
+					score += 35
+					break
+				}
+			}
+			if score > bestScore {
+				bestScore = score
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 {
+			return groups[bestIdx].Name, false
+		}
+		return groups[0].Name, false
+	}
+}
+
 // FindLatestActiveToken 查找账号内此前已创建的同名启用令牌，用于新设备或重新登录后自动找回分组密钥。
 func (c *Client) FindLatestActiveToken(ctx context.Context, tokenName string) (*TokenRecord, string, error) {
 	if c.User == nil || c.User.ID <= 0 {
@@ -554,6 +756,7 @@ func (c *Client) GetUserGroups(ctx context.Context) ([]GroupItem, error) {
 		lowerName := strings.ToLower(name)
 		lowerDesc := strings.ToLower(item.Desc)
 		if item.BillingCurrency != "media" &&
+			!IsSpecialtyTextGroup(name, item.Desc) &&
 			((item.HasNumericRatio && item.RatioNum >= 0.39 && item.RatioNum <= 0.41) ||
 				strings.Contains(lowerName, "0.4") ||
 				strings.Contains(lowerDesc, "0.4x")) {

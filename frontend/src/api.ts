@@ -208,9 +208,28 @@ export interface Announcement {
   updated_at?: string;
 }
 
+export interface CloudClientDefaults {
+  chat_group: string;
+  image_group: string;
+  video_group: string;
+  auto_provision_on_login: boolean;
+  default_chat_model: string;
+  default_reasoning: string;
+  image_ask_before_gen: boolean;
+  video_ask_before_gen: boolean;
+  default_image_model: string;
+  default_video_model: string;
+  default_image_aspect: string;
+  default_image_size: string;
+  default_video_aspect: string;
+  default_video_resolution: string;
+  default_video_duration: number;
+}
+
 export interface DashboardState {
   site: SiteView;
   config: AppConfig;
+  cloud_defaults?: CloudClientDefaults;
   codex: CodexStatus;
   lock: LockStatus;
   setup_ready: boolean;
@@ -236,6 +255,21 @@ export interface AutoLoginResult {
   auto_restored: boolean;
   restored_keys?: string[];
   message?: string;
+  need_restart_codex?: boolean;
+  restart_reason?: string;
+  groups?: GroupItem[];
+  dashboard: DashboardState;
+}
+
+export interface AutoProvisionResult {
+  success: boolean;
+  provisioned?: string[];
+  skipped?: string[];
+  warnings?: string[];
+  used_cloud_config: boolean;
+  message: string;
+  need_restart_codex?: boolean;
+  restart_reason?: string;
   groups?: GroupItem[];
   dashboard: DashboardState;
 }
@@ -282,6 +316,7 @@ declare global {
           SetRememberLogin(enabled: boolean): Promise<ActionResult>;
           Logout6606(): Promise<ActionResult>;
           FetchGroups6606(): Promise<GroupItem[]>;
+          AutoProvisionMissingKeys(): Promise<AutoProvisionResult>;
           AutoBindGroupKey(role: string, groupName: string): Promise<ActionResult>;
           SaveManualKey(role: string, rawKey: string, groupLabel: string): Promise<ActionResult>;
           ClearRoleKey(role: string): Promise<ActionResult>;
@@ -355,6 +390,7 @@ export const api = {
   setRememberLogin: (enabled: boolean) => backend().SetRememberLogin(enabled),
   logout6606: () => backend().Logout6606(),
   fetchGroups6606: () => backend().FetchGroups6606(),
+  autoProvisionMissingKeys: () => backend().AutoProvisionMissingKeys(),
   autoBindGroupKey: (role: string, groupName: string) => backend().AutoBindGroupKey(role, groupName),
   saveManualKey: (role: string, rawKey: string, label: string) => backend().SaveManualKey(role, rawKey, label),
   clearRoleKey: (role: string) => backend().ClearRoleKey(role),

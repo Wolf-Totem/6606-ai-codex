@@ -404,9 +404,12 @@ type AppConfig struct {
 	Image               RoleSlot         `json:"image"`
 	Video               RoleSlot         `json:"video"`
 	Media               MediaSettings    `json:"media"`
-	LastCatalogSyncAt   string           `json:"last_catalog_sync_at"`
-	LastCatalogSource   string           `json:"last_catalog_source"`
-	LastCatalogModelCnt int              `json:"last_catalog_model_count"`
+	LastCatalogSyncAt     string           `json:"last_catalog_sync_at"`
+	LastCatalogSource     string           `json:"last_catalog_source"`
+	LastCatalogModelCnt   int              `json:"last_catalog_model_count"`
+	CloudDefaultsSyncedAt string           `json:"cloud_defaults_synced_at,omitempty"`
+	UserCustomizedBasic   bool             `json:"user_customized_basic,omitempty"`
+	UserCustomizedMedia   bool             `json:"user_customized_media,omitempty"`
 }
 
 // APIBaseURL 仅返回当前版本允许的官方/代理商专属线路，绝不放开外部第三方地址。

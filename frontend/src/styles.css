@@ -267,7 +267,25 @@ body {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
+}
+
+.grid-3 > .card {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.quick-actions-hero {
+  background: linear-gradient(135deg, #ffffff 0%, #eff6ff 100%);
+  border: 1.5px solid #93c5fd;
+  box-shadow: 0 8px 24px rgba(37, 99, 235, 0.1);
+  margin-bottom: 14px;
+  padding: 16px 20px;
+}
+
+.quick-actions-hero .card-title {
+  font-size: 16px;
+  color: #0f172a;
 }
 
 .grid-2 {
@@ -902,8 +920,10 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding: 7px 9px;
   border-radius: 9px;
   border: 1px solid #e2e8f0;
@@ -914,6 +934,14 @@ body {
   text-align: left;
   cursor: pointer;
   transition: all 0.14s ease;
+}
+
+.slot-jump-row > span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .slot-jump-row.needs-action {

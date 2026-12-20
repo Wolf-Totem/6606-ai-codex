@@ -27,6 +27,27 @@ type UninstallReport struct {
 	Remaining    []InstalledCodexItem `json:"remaining"`
 }
 
+// removeAllWithRetry 在 Windows 下为刚退出的进程留出句柄释放时间（如 sqlite\codex.db），避免瞬间删除报占用错误。
+func removeAllWithRetry(path string, attempts int, delay time.Duration) error {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		lastErr = os.RemoveAll(path)
+		if lastErr == nil {
+			return nil
+		}
+		if _, serr := os.Stat(path); os.IsNotExist(serr) {
+			return nil
+		}
+		if i+1 < attempts && delay > 0 {
+			time.Sleep(delay)
+		}
+	}
+	return lastErr
+}
+
 // CleanUserCodexData 在深度清理模式下清空 ~/.codex 内的旧配置与缓存，
 // 但严格保留本软件的加密密钥目录（6606codex 与 agent-*），避免用户重新登录配置密钥。
 func CleanUserCodexData(deepClean bool) (removed []string, warnings []string) {
@@ -52,6 +73,11 @@ func CleanUserCodexData(deepClean bool) (removed []string, warnings []string) {
 	}
 
 	cleanedCount := 0
+	type pendingEntry struct {
+		name string
+		path string
+	}
+	var retryLater []pendingEntry
 	for _, e := range entries {
 		name := e.Name()
 		low := strings.ToLower(name)
@@ -60,10 +86,21 @@ func CleanUserCodexData(deepClean bool) (removed []string, warnings []string) {
 			continue
 		}
 		p := filepath.Join(codexHome, name)
-		if err := os.RemoveAll(p); err != nil {
-			warnings = append(warnings, fmt.Sprintf("未能清理 %s: %v", name, err))
+		if err := removeAllWithRetry(p, 5, 350*time.Millisecond); err != nil {
+			retryLater = append(retryLater, pendingEntry{name: name, path: p})
 		} else {
 			cleanedCount++
+		}
+	}
+	// 对首次因数据库/文件句柄尚未释放而失败的目录，短暂等待后再补清一次
+	if len(retryLater) > 0 {
+		time.Sleep(900 * time.Millisecond)
+		for _, item := range retryLater {
+			if err := removeAllWithRetry(item.path, 4, 450*time.Millisecond); err != nil {
+				warnings = append(warnings, fmt.Sprintf("未能清理 %s（可能仍被系统或终端占用，可稍后关闭相关终端再重试）: %v", item.name, err))
+			} else {
+				cleanedCount++
+			}
 		}
 	}
 	if cleanedCount > 0 {

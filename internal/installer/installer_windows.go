@@ -166,7 +166,8 @@ func OpenStoreInstall(ctx context.Context) error {
 func StopRunningCodex(ctx context.Context) error {
 	// 阶段 1：先向 Codex.exe 主窗口发送正常关闭信号（避免直接强杀触发 Electron/Windows 重启保护导致“越关越重启”）
 	gracefulScript := `
-$procs = Get-CimInstance Win32_Process | Where-Object {
+$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+  $_.ProcessId -ne $PID -and
   $_.Name -ieq 'Codex.exe' -and ($_.ExecutablePath -match 'OpenAI\.Codex' -or $_.ExecutablePath -match 'WindowsApps')
 }
 foreach ($p in $procs) {
@@ -175,32 +176,58 @@ foreach ($p in $procs) {
     if ($gp -and $gp.MainWindowHandle -ne 0) { $null = $gp.CloseMainWindow() }
   } catch {}
 }
-Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList '/IM','Codex.exe' -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+$global:LASTEXITCODE = 0
+exit 0
 `
 	_ = hiddenPowerShell(ctx, gracefulScript).Run()
 
-	// 等待最多 2.5 秒让 Electron 正常退场并顺带关闭子进程
+	// 等待最多 2.5 秒让 Electron 正常退场并顺带关闭子进程，随后彻底清理所有 Codex 后台/数据库占用进程
 	waitScript := `
-for ($i = 0; $i -lt 10; $i++) {
-  $alive = @(Get-CimInstance Win32_Process | Where-Object {
-    ($_.Name -ieq 'Codex.exe' -or $_.Name -ieq 'codex.exe') -and
-    ($_.ExecutablePath -match 'OpenAI\.Codex' -or $_.ExecutablePath -match 'WindowsApps' -or $_.Name -ieq 'codex.exe')
+function Get-CodexTargetProcs {
+  @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    if ($_.ProcessId -eq $PID) { return $false }
+    $n = [string]$_.Name
+    $ep = [string]$_.ExecutablePath
+    $cl = [string]$_.CommandLine
+    if ($n -imatch '6606Codex|CodexLauncher|CodexAgent|cwj-' -or $ep -imatch '6606Codex|CodexLauncher|CodexAgent') {
+      return $false
+    }
+    return (
+      ($n -imatch '^codex(\.exe|-.*\.exe)?$') -or
+      ($ep -imatch 'OpenAI\.Codex|Programs\\Codex|AppData\\Local\\Codex|\\\.codex\\') -or
+      ($cl -imatch 'OpenAI\.Codex|codex-app-server|codex\.db')
+    )
   })
-  if ($alive.Count -eq 0) { exit 0 }
+}
+
+for ($i = 0; $i -lt 10; $i++) {
+  $alive = Get-CodexTargetProcs
+  if ($alive.Count -eq 0) { $global:LASTEXITCODE = 0; exit 0 }
   Start-Sleep -Milliseconds 250
 }
-# 阶段 2：若仍有残留进程（如后台托盘/沙箱守护），先按父进程树杀 Codex.exe，再清理 codex.exe 与辅助进程
-foreach ($img in @('Codex.exe', 'codex.exe', 'codex-windows-sandbox-server.exe', 'codex-code-mode-host.exe', 'codex-command-runner.exe')) {
-  Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList '/F','/T','/IM',$img -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+
+# 阶段 2：若仍有残留进程（如后台托盘/沙箱守护/codex-app-server 占着 sqlite\codex.db），按进程树彻底终止
+foreach ($img in @('Codex.exe', 'codex.exe', 'codex-app-server.exe', 'codex-windows-sandbox-server.exe', 'codex-code-mode-host.exe', 'codex-command-runner.exe')) {
+  try {
+    Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList '/F','/T','/IM',$img -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+  } catch {}
 }
-for ($i = 0; $i -lt 12; $i++) {
-  $alive = @(Get-Process -Name Codex,codex -ErrorAction SilentlyContinue)
-  if ($alive.Count -eq 0) { exit 0 }
+for ($i = 0; $i -lt 14; $i++) {
+  $alive = Get-CodexTargetProcs
+  if ($alive.Count -eq 0) {
+    Start-Sleep -Milliseconds 350
+    $global:LASTEXITCODE = 0
+    exit 0
+  }
   foreach ($p in $alive) {
-    Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList '/F','/T','/PID',"$($p.Id)" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+    try {
+      Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList '/F','/T','/PID',"$($p.ProcessId)" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+    } catch {}
   }
   Start-Sleep -Milliseconds 250
 }
+$global:LASTEXITCODE = 0
+exit 0
 `
 	_ = hiddenPowerShell(ctx, waitScript).Run()
 	return nil
@@ -283,21 +310,30 @@ Get-ItemProperty $regPaths -ErrorAction SilentlyContinue | Where-Object {
   })
 }
 
-# 3. Standalone portable / leftover folders
+# 3. Standalone portable / third-party install folders (only flag if actual executable exists; skip Store app's pure data/cache dir AppData\Local\Codex)
 foreach ($dir in @(
   (Join-Path $env:LOCALAPPDATA 'Programs\Codex'),
   (Join-Path $env:LOCALAPPDATA 'Codex'),
   (Join-Path $env:ProgramFiles 'Codex')
 )) {
   if (Test-Path $dir) {
-    $null = $items.Add([ordered]@{
-      name        = "Codex ($(Split-Path -Leaf $dir))"
-      version     = ''
-      kind        = 'local_dir'
-      identifier  = $dir
-      location    = $dir
-      is_official = $false
-    })
+    $hasExe = $false
+    try {
+      $exes = @(Get-ChildItem -Path $dir -Depth 2 -Filter '*.exe' -File -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -imatch '^(Codex|codex|Update|Uninstall.*)\.exe$'
+      })
+      if ($exes.Count -gt 0) { $hasExe = $true }
+    } catch {}
+    if ($hasExe) {
+      $null = $items.Add([ordered]@{
+        name        = "Codex ($(Split-Path -Leaf $dir))"
+        version     = ''
+        kind        = 'local_dir'
+        identifier  = $dir
+        location    = $dir
+        is_official = $false
+      })
+    }
   }
 }
 
@@ -371,30 +407,78 @@ func UninstallAllCodex(ctx context.Context, deepClean bool) (*UninstallReport, e
 	_ = StopRunningCodex(ctx)
 
 	psScript := `
+$ErrorActionPreference = 'Continue'
 $removed = New-Object System.Collections.ArrayList
 $warnings = New-Object System.Collections.ArrayList
 
-# 兜底清理任何仍活着的非本软件 Codex 进程
-Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-  ($_.Name -imatch '^codex(\.exe|-.*\.exe)?$' -or $_.ExecutablePath -match 'OpenAI\.Codex|Programs\\Codex') -and
-  $_.Name -inotmatch '6606Codex|CodexLauncher|CodexAgent|cwj-'
-} | ForEach-Object {
-  try {
-    Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList '/F','/T','/PID',"$($_.ProcessId)" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
-  } catch {}
+function Remove-DirWithRetry {
+  param([string]$TargetDir, [int]$Attempts = 5)
+  for ($a = 1; $a -le $Attempts; $a++) {
+    if (-not (Test-Path $TargetDir)) { return $null }
+    try {
+      Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction Stop
+      if (-not (Test-Path $TargetDir)) { return $null }
+    } catch {
+      if ($a -eq $Attempts) { return $_.Exception.Message }
+    }
+    Start-Sleep -Milliseconds 400
+  }
+  if (Test-Path $TargetDir) { return '目录仍被占用，重启电脑后可彻底清除' }
+  return $null
 }
-Start-Sleep -Milliseconds 500
+
+# 兜底清理任何仍活着的非本软件 Codex 进程（含 codex-app-server、子进程与占用 sqlite\codex.db 的进程）
+for ($round = 0; $round -lt 6; $round++) {
+  $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    if ($_.ProcessId -eq $PID) { return $false }
+    $n = [string]$_.Name
+    $ep = [string]$_.ExecutablePath
+    $cl = [string]$_.CommandLine
+    if ($n -imatch '6606Codex|CodexLauncher|CodexAgent|cwj-' -or $ep -imatch '6606Codex|CodexLauncher|CodexAgent') {
+      return $false
+    }
+    return (
+      ($n -imatch '^codex(\.exe|-.*\.exe)?$') -or
+      ($ep -imatch 'OpenAI\.Codex|Programs\\Codex|AppData\\Local\\Codex|\\\.codex\\') -or
+      ($cl -imatch 'OpenAI\.Codex|codex-app-server|codex\.db')
+    )
+  })
+  if ($procs.Count -eq 0) { break }
+  foreach ($proc in $procs) {
+    try {
+      Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList '/F','/T','/PID',"$($proc.ProcessId)" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+    } catch {}
+  }
+  Start-Sleep -Milliseconds 350
+}
+Start-Sleep -Milliseconds 400
 
 # 2. 卸载全部 AppX / MSIX Codex 包（包括官方版、其他发布者版、所有 CodexPrimaryRuntime 运行库）
 $pkgs = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object {
   $_.Name -like '*Codex*' -or $_.PackageFamilyName -like '*Codex*'
 })
 foreach ($p in $pkgs) {
-  try {
-    Remove-AppxPackage -Package $p.PackageFullName -ErrorAction Stop
+  $uninstalled = $false
+  $lastErr = ''
+  for ($try = 1; $try -le 2; $try++) {
+    try {
+      Remove-AppxPackage -Package $p.PackageFullName -ErrorAction Stop
+      $uninstalled = $true
+      break
+    } catch {
+      $msg = [string]$_.Exception.Message
+      if ($msg -match '0x80073CF1') {
+        $uninstalled = $true
+        break
+      }
+      $lastErr = $msg
+      Start-Sleep -Milliseconds 600
+    }
+  }
+  if ($uninstalled) {
     $null = $removed.Add("已卸载应用包: $($p.Name) v$($p.Version)")
-  } catch {
-    $null = $warnings.Add("卸载应用包 $($p.Name) 遇到提示: $($_.Exception.Message)")
+  } else {
+    $null = $warnings.Add("卸载应用包 $($p.Name) 遇到提示: $lastErr")
   }
 }
 
@@ -420,23 +504,27 @@ Get-ItemProperty $regPaths -ErrorAction SilentlyContinue | Where-Object {
         }
       } else {
         $exe = ''
-        $args = ''
+        $uninstArgs = ''
         if ($cmdStr.StartsWith('"')) {
           $idx = $cmdStr.IndexOf('"', 1)
           if ($idx -gt 1) {
             $exe = $cmdStr.Substring(1, $idx - 1)
-            $args = $cmdStr.Substring($idx + 1).Trim()
+            $uninstArgs = $cmdStr.Substring($idx + 1).Trim()
           }
         } else {
           $parts = $cmdStr.Split(' ', 2)
           $exe = $parts[0]
-          if ($parts.Length -gt 1) { $args = $parts[1] }
+          if ($parts.Length -gt 1) { $uninstArgs = $parts[1] }
         }
         if ($exe -and (Test-Path $exe)) {
-          if ($args -notmatch '(?i)/S|--silent|/quiet|/qn') {
-            $args = ($args + ' /S').Trim()
+          if ($uninstArgs -notmatch '(?i)/S|--silent|/quiet|/qn') {
+            $uninstArgs = ($uninstArgs + ' /S').Trim()
           }
-          Start-Process -FilePath $exe -ArgumentList $args -WindowStyle Hidden -Wait -ErrorAction Stop
+          if ($uninstArgs) {
+            Start-Process -FilePath $exe -ArgumentList $uninstArgs -WindowStyle Hidden -Wait -ErrorAction Stop
+          } else {
+            Start-Process -FilePath $exe -WindowStyle Hidden -Wait -ErrorAction Stop
+          }
           $null = $removed.Add("已卸载传统安装版: $dn")
         }
       }
@@ -463,13 +551,13 @@ if ($cliFound.Count -gt 0) {
   }
 }
 
-# 5. 清理微软商店包数据目录、桌面端缓存和常见独立安装目录残留
+# 5. 清理微软商店包数据目录、桌面端缓存和常见独立安装目录残留（带重试防文件锁）
 Get-ChildItem "$env:LOCALAPPDATA\Packages" -Filter '*Codex*' -ErrorAction SilentlyContinue | ForEach-Object {
-  try {
-    Remove-Item -Recurse -Force $_.FullName -ErrorAction Stop
+  $rmErr = Remove-DirWithRetry -TargetDir $_.FullName -Attempts 4
+  if (-not $rmErr) {
     $null = $removed.Add("已清理包缓存目录: $($_.Name)")
-  } catch {
-    $null = $warnings.Add("未能完全清理目录 $($_.Name): $($_.Exception.Message)")
+  } else {
+    $null = $warnings.Add("未能完全清理目录 $($_.Name): $rmErr")
   }
 }
 
@@ -480,22 +568,26 @@ foreach ($dir in @(
   (Join-Path $env:LOCALAPPDATA 'codex-updater')
 )) {
   if (Test-Path $dir) {
-    try {
-      Remove-Item -Recurse -Force $dir -ErrorAction Stop
+    $rmErr = Remove-DirWithRetry -TargetDir $dir -Attempts 5
+    if (-not $rmErr) {
       $null = $removed.Add("已清理残留目录: $dir")
-    } catch {
-      $null = $warnings.Add("未能清理目录 $dir: $($_.Exception.Message)")
+    } else {
+      $null = $warnings.Add("未能清理目录 $dir: $rmErr")
     }
   }
 }
 
+$global:LASTEXITCODE = 0
 $json = ([ordered]@{ removed = @($removed); warnings = @($warnings) } | ConvertTo-Json -Compress)
 [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
+exit 0
 `
-	out, err := hiddenPowerShell(ctx, psScript).Output()
-	if err != nil {
-		report.Warnings = append(report.Warnings, "卸载脚本执行遇到异常: "+err.Error())
-	} else {
+	cmd := hiddenPowerShell(ctx, psScript)
+	var stderrBuf strings.Builder
+	cmd.Stderr = &stderrBuf
+	out, err := cmd.Output()
+	parsedOK := false
+	if len(out) > 0 {
 		var parsed struct {
 			Removed  []string `json:"removed"`
 			Warnings []string `json:"warnings"`
@@ -503,6 +595,15 @@ $json = ([ordered]@{ removed = @($removed); warnings = @($warnings) } | ConvertT
 		if json.Unmarshal(decodeBase64UTF8(out), &parsed) == nil {
 			report.RemovedItems = append(report.RemovedItems, parsed.Removed...)
 			report.Warnings = append(report.Warnings, parsed.Warnings...)
+			parsedOK = true
+		}
+	}
+	if err != nil && !parsedOK {
+		detail := strings.TrimSpace(stderrBuf.String())
+		if detail != "" {
+			report.Warnings = append(report.Warnings, "卸载脚本执行遇到异常: "+err.Error()+"（"+detail+"）")
+		} else {
+			report.Warnings = append(report.Warnings, "卸载脚本执行遇到异常: "+err.Error())
 		}
 	}
 

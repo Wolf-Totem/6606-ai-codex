@@ -31,9 +31,9 @@ import {
   Zap,
 } from "lucide-react";
 import {
-  ActionResult,
   Announcement,
   api,
+  CloudClientDefaults,
   CodexManifest,
   CodexUpdateCheck,
   DashboardState,
@@ -74,6 +74,51 @@ function compareVersionNums(a?: string, b?: string): number {
     if (va < vb) return -1;
   }
   return 0;
+}
+
+function isSpecialtyTextGroup(g: GroupItem): boolean {
+  const combined = `${g.name || ""} ${g.desc || ""}`.toLowerCase();
+  const kws = [
+    "自研",
+    "翻译",
+    "translate",
+    "嵌入",
+    "embedding",
+    "embed",
+    "向量",
+    "vector",
+    "语音",
+    "tts",
+    "asr",
+    "audio",
+    "whisper",
+    "ocr",
+    "rerank",
+    "重排",
+    "审核",
+    "moderation",
+    "图片",
+    "生图",
+    "绘图",
+    "画图",
+    "图像",
+    "image",
+    "视频",
+    "video",
+    "音乐",
+    "music",
+    "suno",
+  ];
+  return kws.some((k) => combined.includes(k));
+}
+
+function findGroupByName(list: GroupItem[], target?: string): string {
+  const w = (target || "").trim();
+  if (!w) return "";
+  const exact = list.find((g) => g.name === w);
+  if (exact) return exact.name;
+  const ci = list.find((g) => g.name.trim().toLowerCase() === w.toLowerCase());
+  return ci ? ci.name : "";
 }
 
 export default function App() {
@@ -177,8 +222,13 @@ export default function App() {
   const notify = (kind: "ok" | "err" | "warn", text: string, showRestart = false) =>
     setToast({ kind, text, showRestart });
 
-  const maybePromptRestart = (res: ActionResult) => {
-    if (res.need_restart_codex && res.dashboard.codex.installed) {
+  const maybePromptRestart = (res: {
+    need_restart_codex?: boolean;
+    restart_reason?: string;
+    message?: string;
+    dashboard?: DashboardState;
+  }) => {
+    if (res.need_restart_codex && res.dashboard?.codex.installed) {
       setRestartPrompt({
         reason:
           res.restart_reason ||
@@ -189,36 +239,54 @@ export default function App() {
     }
   };
 
-  const applyGroupsAndAutoPick = (list: GroupItem[], cfgSnap?: DashboardState["config"]) => {
+  const applyGroupsAndAutoPick = (
+    list: GroupItem[],
+    cfgSnap?: DashboardState["config"],
+    cloudDefaults?: CloudClientDefaults
+  ) => {
     setGroups(list);
+    const cd = cloudDefaults || dash?.cloud_defaults;
     setSelectedGroup((prev) => {
       const next = { ...prev };
-      const pickExistingOr = (cur: string, boundName: string | undefined, fallback: () => string) => {
+      const pickBest = (
+        boundName: string | undefined,
+        cloudName: string | undefined,
+        cur: string,
+        fallback: () => string
+      ) => {
+        const bound = findGroupByName(list, boundName);
+        if (bound) return bound;
+        const cloud = findGroupByName(list, cloudName);
+        if (cloud) return cloud;
         if (cur && list.some((g) => g.name === cur)) return cur;
-        if (boundName && list.some((g) => g.name === boundName)) return boundName;
         return fallback();
       };
-      next.chat = pickExistingOr(prev.chat, cfgSnap?.chat.group_name, () => {
-        const rec = list.find((g) => g.recommended_chat);
-        return rec ? rec.name : list[0]?.name || "";
-      });
-      next.image = pickExistingOr(prev.image, cfgSnap?.image.group_name, () => {
-        const img = list.find(
+      next.chat = pickBest(cfgSnap?.chat.group_name, cd?.chat_group, prev.chat, () => {
+        const rec = list.find((g) => g.recommended_chat && !isSpecialtyTextGroup(g));
+        if (rec) return rec.name;
+        const coding = list.find(
           (g) =>
-            g.name.includes("图") ||
-            g.desc.includes("图") ||
-            g.name.toLowerCase().includes("image")
+            g.billing_currency !== "media" &&
+            !isSpecialtyTextGroup(g) &&
+            /codex|编程|代码|code|openai|gpt|综合|通用|特惠|default|默认/i.test(`${g.name} ${g.desc}`)
         );
-        return img ? img.name : list[0]?.name || "";
+        if (coding) return coding.name;
+        const nonSpec = list.find((g) => g.billing_currency !== "media" && !isSpecialtyTextGroup(g));
+        return nonSpec ? nonSpec.name : list[0]?.name || "";
       });
-      next.video = pickExistingOr(prev.video, cfgSnap?.video.group_name, () => {
-        const vid = list.find(
-          (g) =>
-            g.name.includes("视频") ||
-            g.desc.includes("视频") ||
-            g.name.toLowerCase().includes("video")
+      next.image = pickBest(cfgSnap?.image.group_name, cd?.image_group, prev.image, () => {
+        const img = list.find((g) => {
+          const low = `${g.name} ${g.desc}`.toLowerCase();
+          if (low.includes("视频") || low.includes("video")) return false;
+          return /图片|生图|绘图|画图|图像|image|flux|banana|midjourney/i.test(low);
+        });
+        return img ? img.name : "";
+      });
+      next.video = pickBest(cfgSnap?.video.group_name, cd?.video_group, prev.video, () => {
+        const vid = list.find((g) =>
+          /视频|video|sora|veo|kling|可灵|seedance|即梦|jimeng|runway/i.test(`${g.name} ${g.desc}`)
         );
-        return vid ? vid.name : list[0]?.name || "";
+        return vid ? vid.name : "";
       });
       return next;
     });
@@ -275,10 +343,13 @@ export default function App() {
           applyDashboard(res.dashboard);
         }
         if (res.logged_in && res.groups && res.groups.length > 0) {
-          applyGroupsAndAutoPick(res.groups, res.dashboard?.config);
+          applyGroupsAndAutoPick(res.groups, res.dashboard?.config, res.dashboard?.cloud_defaults);
         }
         if (res.auto_restored && res.message) {
-          notify("ok", res.message);
+          notify("ok", res.message, !!res.need_restart_codex);
+        }
+        if (res.need_restart_codex) {
+          maybePromptRestart(res);
         }
       })
       .catch(() => {});
@@ -301,10 +372,13 @@ export default function App() {
     const offBrowserAuth = api.onBrowserAuthDone((res) => {
       if (res.dashboard) applyDashboard(res.dashboard);
       if (res.logged_in && res.groups && res.groups.length > 0) {
-        applyGroupsAndAutoPick(res.groups, res.dashboard?.config);
+        applyGroupsAndAutoPick(res.groups, res.dashboard?.config, res.dashboard?.cloud_defaults);
       }
       if (res.message) {
-        notify(res.logged_in ? "ok" : "err", res.message);
+        notify(res.logged_in ? "ok" : "err", res.message, !!res.need_restart_codex);
+      }
+      if (res.need_restart_codex) {
+        maybePromptRestart(res);
       }
     });
     return () => {
@@ -356,30 +430,30 @@ export default function App() {
       {
         id: "tour-login",
         tab: "keys",
-        title: `第 2 步：直接登录 ${brand} 账号`,
+        title: `第 2 步：直接登录 ${brand} 账号（自动建好密钥）`,
         description: dash?.logged_in
-          ? `已登录账号 ${dash.config.username || ""}，分组也已自动拉取好！直接点「下一步」去选对话分组密钥。`
-          : `直接在高亮框内操作：最推荐点最上面的蓝色「浏览器一键授权登录」（在真实浏览器过人机验证/两步验证后自动回传登录），也可以用下方的「系统访问令牌」或账号密码登录！`,
+          ? `已登录账号 ${dash.config.username || ""}，分组与云端推荐密钥也已自动同步好！直接点「下一步」检查确认即可。`
+          : `直接在高亮框内操作：最推荐点最上面的蓝色「浏览器一键授权登录」（在真实浏览器过人机验证/两步验证后自动回传登录），登录完会自动按云端推荐建好对话/生图/视频密钥，不用再手动逐个点保存！`,
         tip: "登录成功后本步会自动亮起绿色「已完成」，然后点「下一步」。",
         completed: !!dash?.logged_in,
       },
       {
         id: "tour-chat-key",
         tab: "keys",
-        title: "第 3 步：直接选 0.4X 对话分组并一键创建密钥（必填）",
+        title: "第 3 步：确认对话分组密钥（登录后已自动建好）",
         description: dash?.config.chat.configured
-          ? `已绑定对话分组「${dash.config.chat.group_name}」（${dash.config.chat.model_count} 个模型）！如需画图/做视频可往下滑顺手绑生图和视频密钥，或直接点「下一步」。`
-          : "直接操作高亮框：在下拉框里确认推荐的 0.4X 对话分组，点右侧蓝色「一键获取/创建并保存」（也可切到「手动粘贴密钥」粘贴 sk-...）。",
-        tip: "点完保存后，高亮框变成绿色「已保存」就说明完成了，直接点「下一步」！",
+          ? `已自动同步对话分组「${dash.config.chat.group_name}」（${dash.config.chat.model_count} 个模型）！想换别的分组直接在下拉框里选一下就会自动保存生效，无需再点保存，直接点「下一步」即可。`
+          : "直接操作高亮框：在下拉框里选好对话分组就会自动创建并保存密钥（也可切到「手动粘贴密钥」粘贴 sk-...）。",
+        tip: "已经自动保存好就不用重复点保存，只有你想换分组时下拉选一下才会更新！",
         completed: !!dash?.config.chat.configured,
       },
       {
         id: "tour-media",
         tab: "media",
-        title: "第 4 步：直接选好聊天画图习惯并保存（可选）",
+        title: "第 4 步：按需调整聊天画图习惯（点选即自动保存）",
         description:
-          "直接点击高亮框内的卡片选择「每次出图前先问我用哪个模型（推荐）」或「直接用默认模型」，选完点框内右下角「保存生图/视频偏好」即可，不想改也可以直接点「下一步」。",
-        tip: "本步为选配项，默认已经是推荐设置；点完保存或直接点「下一步」即可进入启用！",
+          "直接点击高亮框内的卡片即可自动保存生效：推荐保持「每次出图前先问我用哪个模型」，不想改可以直接点「下一步」。",
+        tip: "本步为选配项，默认已按云端推荐配好；任何修改都会自动保存，无需额外点保存按钮！",
         completed: mediaSaved || !!dash?.config.image.configured || !!dash?.config.video.configured,
       },
       {
@@ -577,9 +651,32 @@ export default function App() {
     }
   };
 
-  const loadGroupsAndAutoPick = async (cfgSnap?: DashboardState["config"]) => {
+  const loadGroupsAndAutoPick = async (
+    cfgSnap?: DashboardState["config"],
+    cloudDefaults?: CloudClientDefaults
+  ) => {
     const list = await api.fetchGroups6606();
-    applyGroupsAndAutoPick(list, cfgSnap || dash?.config);
+    applyGroupsAndAutoPick(list, cfgSnap || dash?.config, cloudDefaults || dash?.cloud_defaults);
+  };
+
+  const finishPostLoginAutoSync = async (
+    user: { username: string; role: number; is_agent?: boolean },
+    prefixMsg: string
+  ) => {
+    setBusy("登录成功，正在按云端默认配置自动同步并创建分组密钥...");
+    const prov = await api.autoProvisionMissingKeys();
+    applyDashboard(prov.dashboard);
+    applyGroupsAndAutoPick(prov.groups || [], prov.dashboard.config, prov.dashboard.cloud_defaults);
+    const adminTag =
+      user.role >= 100 || (prov.dashboard.site.edition === "agent" && user.is_agent)
+        ? "（已识别管理员权限，已解锁高级管理面板）"
+        : "";
+    const rememberTag =
+      prov.dashboard.config.remember_login !== false ? " 已系统加密记住登录态，下次打开自动登录。" : "";
+    notify("ok", `${prefixMsg}欢迎 ${user.username}！${prov.message}${adminTag}${rememberTag}`, !!prov.need_restart_codex);
+    if (prov.need_restart_codex) {
+      maybePromptRestart(prov);
+    }
   };
 
   const handleSaveSiteDomain = () =>
@@ -600,16 +697,7 @@ export default function App() {
         }
         setNeed2FA(false);
         setPassword("");
-        const latestDash = await api.getDashboard();
-        applyDashboard(latestDash);
-        await loadGroupsAndAutoPick(latestDash.config);
-        const adminTag =
-          res.user.role >= 100 || (latestDash.site.edition === "agent" && res.user.is_agent)
-            ? "（已识别管理员权限，已解锁高级管理面板）"
-            : "";
-        const rememberTag =
-          latestDash.config.remember_login !== false ? " 已系统加密记住登录态，下次打开自动登录。" : "";
-        notify("ok", `登录成功！欢迎 ${res.user.username}，已自动拉取你的全部可用分组。${adminTag}${rememberTag}`);
+        await finishPostLoginAutoSync(res.user, "登录成功！");
       } catch (e: any) {
         const msg = String(e?.message || e);
         if (/turnstile|人机|验证/i.test(msg)) {
@@ -631,7 +719,7 @@ export default function App() {
     });
 
   const handleLoginWithAccessToken = () =>
-    run("正在验证系统访问令牌并拉取分组...", async () => {
+    run("正在验证系统访问令牌并同步云端默认密钥...", async () => {
       const uid = parseInt(accessUserID.trim(), 10);
       if (!uid || uid <= 0) {
         throw new Error("请填写正确的数字「用户 ID」（在网页个人设置里可以看到，例如 12）");
@@ -641,28 +729,16 @@ export default function App() {
       }
       const res = await api.loginWithAccessToken(uid, accessTokenInput.trim());
       setAccessTokenInput("");
-      const latestDash = await api.getDashboard();
-      applyDashboard(latestDash);
-      await loadGroupsAndAutoPick(latestDash.config);
-      const adminTag =
-        res.user.role >= 100 || (latestDash.site.edition === "agent" && res.user.is_agent)
-          ? "（已识别管理员权限，已解锁高级管理面板）"
-          : "";
-      const rememberTag =
-        latestDash.config.remember_login !== false ? " 已系统加密记住，下次打开直接自动登录。" : "";
-      notify("ok", `令牌登录成功！欢迎 ${res.user.username}，已自动拉取全部分组。${adminTag}${rememberTag}`);
+      await finishPostLoginAutoSync(res.user, "令牌登录成功！");
     });
 
   const handleVerify2FA = () =>
-    run("正在完成两步验证...", async () => {
+    run("正在完成两步验证并自动同步密钥...", async () => {
       const res = await api.verify2FA6606(twoFACode);
       setNeed2FA(false);
       setTwoFACode("");
       setPassword("");
-      const latestDash = await api.getDashboard();
-      applyDashboard(latestDash);
-      await loadGroupsAndAutoPick(latestDash.config);
-      notify("ok", `两步验证通过！欢迎 ${res.user.username}，已自动拉取可用分组并加密记住登录会话。`);
+      await finishPostLoginAutoSync(res.user, "两步验证通过！");
     });
 
   const handleToggleRememberLogin = (enabled: boolean) =>
@@ -680,17 +756,39 @@ export default function App() {
       notify("ok", res.message);
     });
 
-  const handleAutoBind = (role: RoleKey) =>
-    run("正在切换/创建分组密钥并同步模型...", async () => {
-      const groupName = selectedGroup[role];
+  const handleAutoBind = (role: RoleKey, overrideGroup?: string) =>
+    run("正在自动同步分组密钥与最新模型...", async () => {
+      const groupName = (overrideGroup ?? selectedGroup[role]).trim();
       if (!groupName) {
         throw new Error("请先登录账号并选择对应分组");
       }
       const res = await api.autoBindGroupKey(role, groupName);
       applyDashboard(res.dashboard);
+      setSelectedGroup((p) => ({ ...p, [role]: groupName }));
       notify("ok", res.message, !!res.need_restart_codex);
       maybePromptRestart(res);
     });
+
+  const autoSaveMedia = (nextMedia: MediaSettings) => {
+    setMediaForm(nextMedia);
+    run("正在自动保存生图/视频偏好...", async () => {
+      const res = await api.saveMediaPreferences(nextMedia);
+      applyDashboard(res.dashboard);
+      setMediaSaved(true);
+      notify("ok", "生图与生视频偏好已自动保存，并同步好内置技能包（重启 Codex 后生效）。", !!res.need_restart_codex);
+    });
+  };
+
+  const autoSaveBasic = (nextModel: string, nextReasoning: string, nextAutoSync: boolean) => {
+    setDefaultChatModel(nextModel);
+    setDefaultReasoning(nextReasoning);
+    setAutoSyncModels(nextAutoSync);
+    run("正在自动保存基础设置...", async () => {
+      const res = await api.saveBasicSettings(nextModel, nextReasoning, nextAutoSync);
+      applyDashboard(res.dashboard);
+      notify("ok", "默认模型与自动同步设置已自动保存。", !!res.need_restart_codex);
+    });
+  };
 
   const handleManualSave = (role: RoleKey) =>
     run("正在联网核验密钥并同步模型...", async () => {
@@ -918,6 +1016,14 @@ export default function App() {
   ) => {
     const slot = cfg[role];
     const mode = roleTab[role];
+    const cloudGroupForRole =
+      role === "chat"
+        ? dash.cloud_defaults?.chat_group
+        : role === "image"
+        ? dash.cloud_defaults?.image_group
+        : dash.cloud_defaults?.video_group;
+    const isSyncedCurrent =
+      slot.configured && !!selectedGroup[role] && selectedGroup[role] === slot.group_name;
     return (
       <div className="card" key={role} data-tour={tourId} data-role={role}>
         <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
@@ -925,8 +1031,11 @@ export default function App() {
             {icon}
             <span>{title}</span>
             <span className={`badge ${slot.configured ? "ok" : requiredTag === "必填" ? "warn" : "muted"}`}>
-              {slot.configured ? `已保存（${slot.model_count} 个可用模型）` : `未配置 · ${requiredTag}`}
+              {slot.configured ? `已自动同步（${slot.model_count} 个模型）` : `未配置 · ${requiredTag}`}
             </span>
+            {cloudGroupForRole && slot.group_name === cloudGroupForRole && (
+              <span className="badge info">☁ 云端默认</span>
+            )}
           </div>
           {slot.configured && (
             <button
@@ -978,7 +1087,7 @@ export default function App() {
             className={`seg-tab ${mode === "auto" ? "active" : ""}`}
             onClick={() => setRoleTab((p) => ({ ...p, [role]: "auto" }))}
           >
-            登录账号自动选分组建 Key
+            登录后自动创建 / 下拉改分组即生效
           </button>
           <button
             className={`seg-tab ${mode === "manual" ? "active" : ""}`}
@@ -992,44 +1101,63 @@ export default function App() {
           <div>
             {groups.length === 0 ? (
               <div style={{ fontSize: 12.5, color: "#64748b", marginBottom: 8 }}>
-                请先在上方登录你的 {brand} 账号，登录成功后会自动列出你的全部分组，点一下即可自动创建或复用密钥。
+                在上方登录你的 {brand} 账号后，会自动按云端推荐建好并保存此分组密钥；无需手动一步步点保存。
               </div>
             ) : (
               <div className="row">
                 <select
                   className="select"
                   style={{ flex: 1, minWidth: 260 }}
+                  disabled={!!busy}
                   value={selectedGroup[role]}
-                  onChange={(e) => setSelectedGroup((p) => ({ ...p, [role]: e.target.value }))}
+                  onChange={(e) => {
+                    const nextGroup = e.target.value;
+                    setSelectedGroup((p) => ({ ...p, [role]: nextGroup }));
+                    if (nextGroup && (!slot.configured || nextGroup !== slot.group_name)) {
+                      handleAutoBind(role, nextGroup);
+                    }
+                  }}
                 >
-                  {groups.map((g) => (
-                    <option key={g.name} value={g.name}>
-                      {g.name}
-                      {g.ratio_text ? `（倍率 ${g.ratio_text}）` : ""}
-                      {g.recommended_chat ? " ★ 推荐 0.4X" : ""}
-                      {g.desc ? ` - ${g.desc.slice(0, 28)}` : ""}
-                    </option>
-                  ))}
+                  {!selectedGroup[role] && <option value="">（暂未绑定，选择任意分组即自动创建并保存）</option>}
+                  {groups.map((g) => {
+                    const isCloudDef =
+                      !!cloudGroupForRole &&
+                      g.name.trim().toLowerCase() === cloudGroupForRole.trim().toLowerCase();
+                    return (
+                      <option key={g.name} value={g.name}>
+                        {g.name}
+                        {g.ratio_text ? `（倍率 ${g.ratio_text}）` : ""}
+                        {isCloudDef ? " ☁ 云端推荐" : g.recommended_chat && role === "chat" ? " ★ 推荐 0.4X" : ""}
+                        {g.desc ? ` - ${g.desc.slice(0, 28)}` : ""}
+                      </option>
+                    );
+                  })}
                 </select>
-                <button
-                  className="btn btn-primary"
-                  disabled={!!busy || !selectedGroup[role]}
-                  onClick={() => handleAutoBind(role)}
-                >
-                  <Sparkles size={15} />
-                  {slot.configured && selectedGroup[role] && selectedGroup[role] !== slot.group_name
-                    ? "切换分组并立即生效"
-                    : slot.configured
-                    ? "更新/同步此分组"
-                    : "一键获取/创建并保存"}
-                </button>
+                {isSyncedCurrent ? (
+                  <button
+                    className="btn btn-sm"
+                    disabled={!!busy || !selectedGroup[role]}
+                    title="已自动保存生效；仅在站点刚上线新模型时点此刷新模型列表"
+                    onClick={() => handleAutoBind(role, selectedGroup[role])}
+                  >
+                    <RefreshCw size={14} /> 刷新模型
+                  </button>
+                ) : (
+                  <button
+                    className="btn btn-primary"
+                    disabled={!!busy || !selectedGroup[role]}
+                    onClick={() => handleAutoBind(role, selectedGroup[role])}
+                  >
+                    <Sparkles size={15} /> 同步此分组密钥
+                  </button>
+                )}
               </div>
             )}
-            {slot.configured && setupReady && (
-              <div style={{ fontSize: 12, color: "#0369a1", marginTop: 8 }}>
-                💡 已配置好的 Codex 随时可以在上方换选其他分组点右侧按钮：会自动替换密钥、免管理员弹窗同步该分组的新模型，并弹窗询问是否立即重启 Codex！
-              </div>
-            )}
+            <div style={{ fontSize: 12, color: isSyncedCurrent ? "#047857" : "#0369a1", marginTop: 8 }}>
+              {isSyncedCurrent
+                ? "✅ 当前分组密钥已自动保存生效，无需再点保存！只有当你在上方下拉框更换成其他分组时，才会自动重新建密并同步该分组的新模型。"
+                : "💡 在上方下拉框直接选中想用的分组，松手即自动创建/复用密钥并保存（无需额外点保存）。"}
+            </div>
           </div>
         ) : (
           <div className="grid-2">
@@ -1270,13 +1398,13 @@ export default function App() {
               className="btn btn-sm"
               disabled={!!busy}
               onClick={() =>
-                run("正在刷新状态...", async () => {
-                  if (isLauncherEdition) {
-                    const res = await api.reloadAgentSite();
-                    applyDashboard(res.dashboard);
-                  } else {
-                    await refresh();
-                  }
+                run("正在刷新状态与云端默认配置...", async () => {
+                  const res = await api.reloadAgentSite();
+                  applyDashboard(res.dashboard);
+                  api
+                    .checkCodexUpdate()
+                    .then((cu) => setCodexUpdate(cu))
+                    .catch(() => {});
                   api
                     .getAnnouncement()
                     .then((ann) => setAnnouncement(ann))
@@ -1478,99 +1606,71 @@ export default function App() {
               </div>
             )}
 
-            {/* 首页常驻双版本状态条：一眼看清桌面端 & Codex 是否都是最新 */}
-            <div className="home-version-strip">
-              <div className="row" style={{ gap: 14, flexWrap: "wrap" }}>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <strong style={{ color: "#0f172a" }}>当前桌面软件：</strong>
-                  <span className="mono">v{dash.app_version}</span>
-                  {updateInfo?.has_update ? (
-                    <span
-                      className="badge warn"
-                      style={{ cursor: "pointer" }}
-                      onClick={() => setUpdateModalOpen(true)}
-                    >
-                      发现新版 v{updateInfo.latest_version}
-                    </span>
-                  ) : updateInfo ? (
-                    <span className="badge ok">已是最新版</span>
-                  ) : (
-                    <span className="badge muted">待检查</span>
-                  )}
-                </span>
-                <span style={{ color: "#cbd5e1" }}>|</span>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <strong style={{ color: "#0f172a" }}>官方 Codex：</strong>
-                  <span className="mono">{codex.installed ? `v${codex.version}` : "未安装"}</span>
-                  {codexUpdate?.has_update ? (
-                    <span
-                      className="badge warn"
-                      style={{ cursor: "pointer" }}
-                      onClick={openVersionCenter}
-                    >
-                      可升级 v{codexUpdate.latest_version}
-                    </span>
-                  ) : codexUpdate?.up_to_date ? (
-                    <span className="badge ok">已是最新版</span>
-                  ) : !codex.installed ? (
-                    <span className="badge warn">待安装</span>
-                  ) : null}
-                </span>
+            {/* 核心快捷操作置顶展示：一进软件即可一眼看到并一键启用、装技能包、启动/重启 Codex */}
+            <div className="card quick-actions-hero">
+              <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <div className="card-title" style={{ margin: 0 }}>
+                  <Sparkles size={18} color="#2563eb" /> 快捷配置与启动
+                  <span className={`badge ${setupReady ? "ok" : "warn"}`}>
+                    {setupReady ? "已就绪" : !cfg.chat.configured ? "待登录配密钥" : "待一键启用"}
+                  </span>
+                </div>
+                {cfg.last_catalog_sync_at && (
+                  <span style={{ fontSize: 12, color: "#475569" }}>
+                    上次模型同步：{cfg.last_catalog_sync_at}（{cfg.last_catalog_model_count} 个模型）
+                  </span>
+                )}
               </div>
-              <div className="row" style={{ gap: 8 }}>
+              <p className="card-sub" style={{ marginBottom: 12 }}>
+                「一键应用配置并启用」会自动同步最新模型、写入配置并把生图/生视频技能包一并装进 Codex；改完分组或设置后直接点「重启 Codex」立即生效。
+              </p>
+              <div className="row" style={{ gap: 10 }}>
+                {!cfg.chat.configured && (
+                  <button className="btn btn-primary" onClick={() => setTab("keys")}>
+                    <KeyRound size={16} /> 去登录自动建密钥 →
+                  </button>
+                )}
                 <button
-                  className={`btn btn-sm ${updateInfo?.has_update ? "btn-check-urgent" : "btn-check-app"}`}
-                  disabled={!!busy || checkingUpdate}
-                  onClick={updateInfo?.has_update ? () => setUpdateModalOpen(true) : handleManualCheckUpdate}
+                  className={`btn ${cfg.chat.configured ? "btn-primary" : ""}`}
+                  data-tour="tour-apply"
+                  disabled={!!busy || !cfg.chat.configured || !codex.installed}
+                  onClick={handleApplyConfig}
                 >
-                  <RefreshCw size={13} />{" "}
-                  {checkingUpdate
-                    ? "正在检查软件更新..."
-                    : updateInfo?.has_update
-                    ? `升级软件 v${updateInfo.latest_version}`
-                    : "检查软件更新"}
+                  <ShieldCheck size={16} /> 一键应用配置并启用
                 </button>
                 <button
-                  className={`btn btn-sm ${codexUpdate?.has_update ? "btn-check-urgent" : "btn-check-codex"}`}
-                  disabled={!!busy || checkingCodexUpdate}
-                  onClick={codexUpdate?.has_update ? openVersionCenter : handleCheckCodexUpdate}
+                  className="btn btn-skill"
+                  disabled={!!busy}
+                  onClick={handleInstallMediaSkill}
                 >
-                  <Package size={13} />{" "}
-                  {checkingCodexUpdate
-                    ? "正在检测 Codex..."
-                    : codexUpdate?.has_update
-                    ? `更新 Codex v${codexUpdate.latest_version}`
-                    : "检查 Codex 更新"}
+                  <Sparkles size={16} />
+                  {lock.skill_installed && lock.mcp_registered ? "更新生图/视频技能包 ✓" : "安装生图/视频技能包"}
                 </button>
-              </div>
-            </div>
-
-            {!cfg.guide_dismissed && (
-              <div className="guide-banner">
-                <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
-                  <div>
-                    <div style={{ fontWeight: 700, fontSize: 14.5, marginBottom: 4 }}>
-                      👋 第一次用？点右边「开启悬浮一步步引导」手把手带你走一遍！
-                    </div>
-                    <div style={{ fontSize: 12.5, color: "#1e40af" }}>
-                      ① 检查/下载安装 Codex → ② 登录 {brand} 自动建 0.4X 对话密钥（可选绑生图/视频密钥）→ ③ 点「一键应用配置并启用」→ ④ 点「启动 / 重启 Codex」直接开用！每一步都可以在高亮框里直接点选操作！
-                    </div>
-                  </div>
-                  <div className="row" style={{ flexShrink: 0 }}>
-                    <button className="btn btn-sm btn-primary" onClick={handleStartTour}>
-                      <Sparkles size={13} /> 开启悬浮一步步引导
-                    </button>
-                    <button
-                      className="btn btn-sm"
-                      title="关闭后不再在首页显示，随时可从左侧菜单打开新手指南"
-                      onClick={() => handleToggleGuideBanner(true)}
-                    >
-                      <X size={14} /> 关闭提示
-                    </button>
-                  </div>
+                <button
+                  className="btn"
+                  disabled={!!busy || !cfg.chat.configured}
+                  onClick={handleSyncModels}
+                >
+                  <RefreshCw size={15} /> 同步最新模型
+                </button>
+                <div className="row" style={{ gap: 8 }} data-tour="tour-launch-shortcuts">
+                  <button
+                    className="btn btn-success"
+                    disabled={!!busy || !codex.installed}
+                    onClick={handleLaunch}
+                  >
+                    <Play size={15} /> 启动 Codex
+                  </button>
+                  <button
+                    className="btn"
+                    disabled={!!busy || !codex.installed}
+                    onClick={handleRestartCodex}
+                  >
+                    <RotateCw size={15} /> 重启 Codex
+                  </button>
                 </div>
               </div>
-            )}
+            </div>
 
             <div className="grid-3">
               {/* 卡片 1：首页展示清爽状态 + 直达安装/升级入口（方便第一步悬浮引导直接点） */}
@@ -1664,12 +1764,12 @@ export default function App() {
                   ) : (
                     <div style={{ fontSize: 12, color: "#64748b" }}>
                       {setupReady
-                        ? `${brand} 专线与内置生图/生视频功能均已就绪，点下方「启动 / 重启 Codex」即可开始使用。`
+                        ? `${brand} 专线与内置生图/生视频功能均已就绪，点上方「启动 / 重启 Codex」即可开始使用。`
                         : !cfg.chat.configured
-                        ? "还没有配置对话密钥，点这张卡片或下方按钮直接跳转去登录并配好 0.4X 对话密钥。"
+                        ? "还没有配置对话密钥，点此前往登录账号，登录完会自动按云端推荐建好密钥。"
                         : !codex.installed
                         ? "请先安装官方原版 Codex 客户端，点此即可直接打开版本中心下载。"
-                        : "对话密钥已就绪！点此或下方「一键应用配置并启用」即可立即完成全部对接。"}
+                        : "对话密钥已就绪！点此或上方「一键应用配置并启用」即可立即完成全部对接。"}
                     </div>
                   )}
                 </div>
@@ -1693,10 +1793,11 @@ export default function App() {
                   <button
                     type="button"
                     className={`slot-jump-row ${!cfg.chat.configured ? "needs-action" : ""}`}
+                    title={cfg.chat.configured ? `对话写代码：${cfg.chat.group_name}（${cfg.chat.model_count} 个模型）` : "前往配置对话密钥"}
                     onClick={() => jumpToKeyRole("chat")}
                   >
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      对话写代码：{" "}
+                    <span>
+                      对话：{" "}
                       <strong>
                         {cfg.chat.configured ? `✅ ${cfg.chat.group_name}（${cfg.chat.model_count}）` : "⚠ 待配置"}
                       </strong>
@@ -1708,12 +1809,13 @@ export default function App() {
                   <button
                     type="button"
                     className="slot-jump-row"
+                    title={cfg.image.configured ? `图像生成：${cfg.image.group_name}（${cfg.image.model_count} 个模型）` : "前往配置生图密钥"}
                     onClick={() => jumpToKeyRole("image")}
                   >
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      图像生成：{" "}
+                    <span>
+                      生图：{" "}
                       <strong>
-                        {cfg.image.configured ? `✅ ${cfg.image.group_name}（${cfg.image.model_count}）` : "未配置（选填）"}
+                        {cfg.image.configured ? `✅ ${cfg.image.group_name}（${cfg.image.model_count}）` : "未配置"}
                       </strong>
                     </span>
                     <span className="slot-jump-link">
@@ -1723,12 +1825,13 @@ export default function App() {
                   <button
                     type="button"
                     className="slot-jump-row"
+                    title={cfg.video.configured ? `视频生成：${cfg.video.group_name}（${cfg.video.model_count} 个模型）` : "前往配置视频密钥"}
                     onClick={() => jumpToKeyRole("video")}
                   >
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      视频生成：{" "}
+                    <span>
+                      视频：{" "}
                       <strong>
-                        {cfg.video.configured ? `✅ ${cfg.video.group_name}（${cfg.video.model_count}）` : "未配置（选填）"}
+                        {cfg.video.configured ? `✅ ${cfg.video.group_name}（${cfg.video.model_count}）` : "未配置"}
                       </strong>
                     </span>
                     <span className="slot-jump-link">
@@ -1739,65 +1842,99 @@ export default function App() {
               </div>
             </div>
 
-            <div className="card">
-              <div className="card-title">
-                <Sparkles size={17} color="#2563eb" /> 快捷操作
+            {/* 首页常驻双版本状态条：一眼看清桌面端 & Codex 是否都是最新 */}
+            <div className="home-version-strip">
+              <div className="row" style={{ gap: 14, flexWrap: "wrap" }}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <strong style={{ color: "#0f172a" }}>当前桌面软件：</strong>
+                  <span className="mono">v{dash.app_version}</span>
+                  {updateInfo?.has_update ? (
+                    <span
+                      className="badge warn"
+                      style={{ cursor: "pointer" }}
+                      onClick={() => setUpdateModalOpen(true)}
+                    >
+                      发现新版 v{updateInfo.latest_version}
+                    </span>
+                  ) : updateInfo ? (
+                    <span className="badge ok">已是最新版</span>
+                  ) : (
+                    <span className="badge muted">待检查</span>
+                  )}
+                </span>
+                <span style={{ color: "#cbd5e1" }}>|</span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <strong style={{ color: "#0f172a" }}>官方 Codex：</strong>
+                  <span className="mono">{codex.installed ? `v${codex.version}` : "未安装"}</span>
+                  {codexUpdate?.has_update ? (
+                    <span
+                      className="badge warn"
+                      style={{ cursor: "pointer" }}
+                      onClick={openVersionCenter}
+                    >
+                      可升级 v{codexUpdate.latest_version}
+                    </span>
+                  ) : codexUpdate?.up_to_date ? (
+                    <span className="badge ok">已是最新版</span>
+                  ) : !codex.installed ? (
+                    <span className="badge warn">待安装</span>
+                  ) : null}
+                </span>
               </div>
-              <p className="card-sub">
-                「一键应用配置并启用」会自动同步最新模型、写入配置并把生图/生视频技能包一并装进 Codex；你也可以随时单独点醒目的「安装生图/视频技能包」按钮一键安装或刷新技能包！
-              </p>
-              <div className="row">
+              <div className="row" style={{ gap: 8 }}>
                 <button
-                  className="btn btn-primary"
-                  data-tour="tour-apply"
-                  disabled={!!busy || !cfg.chat.configured || !codex.installed}
-                  onClick={handleApplyConfig}
+                  className={`btn btn-sm ${updateInfo?.has_update ? "btn-check-urgent" : "btn-check-app"}`}
+                  disabled={!!busy || checkingUpdate}
+                  onClick={updateInfo?.has_update ? () => setUpdateModalOpen(true) : handleManualCheckUpdate}
                 >
-                  <ShieldCheck size={16} /> 一键应用配置并启用
+                  <RefreshCw size={13} />{" "}
+                  {checkingUpdate
+                    ? "正在检查软件更新..."
+                    : updateInfo?.has_update
+                    ? `升级软件 v${updateInfo.latest_version}`
+                    : "检查软件更新"}
                 </button>
                 <button
-                  className="btn btn-skill"
-                  disabled={!!busy}
-                  onClick={handleInstallMediaSkill}
+                  className={`btn btn-sm ${codexUpdate?.has_update ? "btn-check-urgent" : "btn-check-codex"}`}
+                  disabled={!!busy || checkingCodexUpdate}
+                  onClick={codexUpdate?.has_update ? openVersionCenter : handleCheckCodexUpdate}
                 >
-                  <Sparkles size={16} />
-                  {lock.skill_installed && lock.mcp_registered ? "更新生图/视频技能包 ✓" : "安装生图/视频技能包"}
+                  <Package size={13} />{" "}
+                  {checkingCodexUpdate
+                    ? "正在检测 Codex..."
+                    : codexUpdate?.has_update
+                    ? `更新 Codex v${codexUpdate.latest_version}`
+                    : "检查 Codex 更新"}
                 </button>
-                <button
-                  className="btn"
-                  disabled={!!busy || !cfg.chat.configured}
-                  onClick={handleSyncModels}
-                >
-                  <RefreshCw size={15} /> 同步最新模型
-                </button>
-                <div className="row" style={{ gap: 8 }} data-tour="tour-launch-shortcuts">
-                  <button
-                    className="btn btn-success"
-                    disabled={!!busy || !codex.installed}
-                    onClick={handleLaunch}
-                  >
-                    <Play size={15} /> 启动 Codex
-                  </button>
-                  <button
-                    className="btn"
-                    disabled={!!busy || !codex.installed}
-                    onClick={handleRestartCodex}
-                  >
-                    <RotateCw size={15} /> 重启 Codex
-                  </button>
-                </div>
-                {!cfg.chat.configured && (
-                  <button className="btn" onClick={() => setTab("keys")}>
-                    <KeyRound size={15} /> 去登录 / 填密钥 →
-                  </button>
-                )}
               </div>
-              {cfg.last_catalog_sync_at && (
-                <div style={{ marginTop: 12, fontSize: 12, color: "#64748b" }}>
-                  上次模型同步：{cfg.last_catalog_sync_at} · 当前可用 {cfg.last_catalog_model_count} 个对话模型
-                </div>
-              )}
             </div>
+
+            {!cfg.guide_dismissed && (
+              <div className="guide-banner">
+                <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 4 }}>
+                      👋 第一次用？点右边「开启悬浮一步步引导」手把手带你走一遍！
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "#1e40af" }}>
+                      ① 安装 Codex → ② 登录 {brand} 自动按云端推荐建好密钥 → ③ 点上方「一键应用配置并启用」→ ④ 点「启动 Codex」直接开用！
+                    </div>
+                  </div>
+                  <div className="row" style={{ flexShrink: 0 }}>
+                    <button className="btn btn-sm btn-primary" onClick={handleStartTour}>
+                      <Sparkles size={13} /> 开启悬浮一步步引导
+                    </button>
+                    <button
+                      className="btn btn-sm"
+                      title="关闭后不再在首页显示，随时可从左侧菜单打开新手指南"
+                      onClick={() => handleToggleGuideBanner(true)}
+                    >
+                      <X size={14} /> 关闭提示
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </>
         )}
 
@@ -2261,27 +2398,28 @@ export default function App() {
               <div className="radio-group">
                 <div
                   className={`radio-card ${mediaForm.image_mode === "ask" ? "selected" : ""}`}
-                  onClick={() => setMediaForm({ ...mediaForm, image_mode: "ask" })}
+                  onClick={() => autoSaveMedia({ ...mediaForm, image_mode: "ask" })}
                 >
                   <div className="radio-card-title">每次出图前先问我用哪个模型（推荐）</div>
                   <div className="radio-card-desc">Codex 会先实时查一遍你生图分组最新模型，让你拍板再扣费生成</div>
                 </div>
                 <div
                   className={`radio-card ${mediaForm.image_mode === "default" ? "selected" : ""}`}
-                  onClick={() => setMediaForm({ ...mediaForm, image_mode: "default" })}
+                  onClick={() => autoSaveMedia({ ...mediaForm, image_mode: "default" })}
                 >
                   <div className="radio-card-title">直接使用下方默认生图模型</div>
                   <div className="radio-card-desc">你说画什么它就直接按默认模型出图，你口头指定别的模型时仍按你说的换</div>
                 </div>
               </div>
 
-              <div className="grid-3" style={{ marginBottom: 12 }}>
+              <div className="grid-3" style={{ marginBottom: 10 }}>
                 <div className="field">
                   <label>默认生图模型（来自生图分组实时清单）</label>
                   <select
                     className="select"
+                    disabled={!!busy}
                     value={mediaForm.default_image_model}
-                    onChange={(e) => setMediaForm({ ...mediaForm, default_image_model: e.target.value })}
+                    onChange={(e) => autoSaveMedia({ ...mediaForm, default_image_model: e.target.value })}
                   >
                     <option value="">（不设默认，每次询问）</option>
                     {(cfg.image.models || []).map((m) => (
@@ -2295,8 +2433,9 @@ export default function App() {
                   <label>默认图片比例</label>
                   <select
                     className="select"
+                    disabled={!!busy}
                     value={mediaForm.default_image_size}
-                    onChange={(e) => setMediaForm({ ...mediaForm, default_image_size: e.target.value })}
+                    onChange={(e) => autoSaveMedia({ ...mediaForm, default_image_size: e.target.value })}
                   >
                     {["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"].map((s) => (
                       <option key={s} value={s}>
@@ -2309,8 +2448,9 @@ export default function App() {
                   <label>默认画质档位</label>
                   <select
                     className="select"
+                    disabled={!!busy}
                     value={mediaForm.default_image_quality}
-                    onChange={(e) => setMediaForm({ ...mediaForm, default_image_quality: e.target.value })}
+                    onChange={(e) => autoSaveMedia({ ...mediaForm, default_image_quality: e.target.value })}
                   >
                     {["512", "1K", "2K", "4K"].map((q) => (
                       <option key={q} value={q}>
@@ -2321,25 +2461,8 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-                <span style={{ fontSize: 12, color: "#64748b" }}>
-                  选好后可以直接点右侧保存，也可以往下继续调视频默认参数一起保存。
-                </span>
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={!!busy}
-                  onClick={() =>
-                    run("正在保存生图与生视频设置...", async () => {
-                      const res = await api.saveMediaPreferences(mediaForm);
-                      applyDashboard(res.dashboard);
-                      setMediaSaved(true);
-                      notify("ok", res.message, !!res.need_restart_codex);
-                      maybePromptRestart(res);
-                    })
-                  }
-                >
-                  <Check size={13} /> 保存生图/视频偏好
-                </button>
+              <div style={{ fontSize: 12, color: "#047857" }}>
+                ✅ 所有选项修改后会自动保存并同步到 Codex 技能包，无需再手动点保存！
               </div>
             </div>
 
@@ -2354,14 +2477,14 @@ export default function App() {
               <div className="radio-group">
                 <div
                   className={`radio-card ${mediaForm.video_mode === "ask" ? "selected" : ""}`}
-                  onClick={() => setMediaForm({ ...mediaForm, video_mode: "ask" })}
+                  onClick={() => autoSaveMedia({ ...mediaForm, video_mode: "ask" })}
                 >
                   <div className="radio-card-title">每次做视频前先问我用哪个模型（推荐）</div>
                   <div className="radio-card-desc">视频费用相对高，先列出当前视频分组可用模型和参数让你确认最稳妥</div>
                 </div>
                 <div
                   className={`radio-card ${mediaForm.video_mode === "default" ? "selected" : ""}`}
-                  onClick={() => setMediaForm({ ...mediaForm, video_mode: "default" })}
+                  onClick={() => autoSaveMedia({ ...mediaForm, video_mode: "default" })}
                 >
                   <div className="radio-card-title">直接使用下方默认视频模型</div>
                   <div className="radio-card-desc">直接按你定好的默认视频模型、画幅、清晰度和秒数发起生成</div>
@@ -2373,8 +2496,9 @@ export default function App() {
                   <label>默认视频模型（来自视频分组实时清单）</label>
                   <select
                     className="select"
+                    disabled={!!busy}
                     value={mediaForm.default_video_model}
-                    onChange={(e) => setMediaForm({ ...mediaForm, default_video_model: e.target.value })}
+                    onChange={(e) => autoSaveMedia({ ...mediaForm, default_video_model: e.target.value })}
                   >
                     <option value="">（不设默认，每次询问）</option>
                     {(cfg.video.models || []).map((m) => (
@@ -2392,12 +2516,17 @@ export default function App() {
                       style={{ flex: 1 }}
                       value={mediaForm.output_dir}
                       onChange={(e) => setMediaForm({ ...mediaForm, output_dir: e.target.value })}
+                      onBlur={() => {
+                        if (mediaForm.output_dir !== cfg.media.output_dir) {
+                          autoSaveMedia(mediaForm);
+                        }
+                      }}
                     />
                     <button
                       className="btn"
                       onClick={async () => {
                         const dir = await api.pickOutputDirectory();
-                        if (dir) setMediaForm({ ...mediaForm, output_dir: dir });
+                        if (dir) autoSaveMedia({ ...mediaForm, output_dir: dir });
                       }}
                     >
                       <FolderOpen size={15} /> 选择
@@ -2406,13 +2535,14 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid-3" style={{ marginBottom: 14 }}>
+              <div className="grid-3" style={{ marginBottom: 10 }}>
                 <div className="field" style={{ marginBottom: 0 }}>
                   <label>默认视频画幅</label>
                   <select
                     className="select"
+                    disabled={!!busy}
                     value={mediaForm.default_video_aspect}
-                    onChange={(e) => setMediaForm({ ...mediaForm, default_video_aspect: e.target.value })}
+                    onChange={(e) => autoSaveMedia({ ...mediaForm, default_video_aspect: e.target.value })}
                   >
                     {["16:9", "9:16", "1:1", "4:3", "3:4"].map((a) => (
                       <option key={a} value={a}>
@@ -2425,8 +2555,9 @@ export default function App() {
                   <label>默认清晰度</label>
                   <select
                     className="select"
+                    disabled={!!busy}
                     value={mediaForm.default_video_resolution}
-                    onChange={(e) => setMediaForm({ ...mediaForm, default_video_resolution: e.target.value })}
+                    onChange={(e) => autoSaveMedia({ ...mediaForm, default_video_resolution: e.target.value })}
                   >
                     {["480p", "720p", "768p", "1080p"].map((r) => (
                       <option key={r} value={r}>
@@ -2446,25 +2577,18 @@ export default function App() {
                     onChange={(e) =>
                       setMediaForm({ ...mediaForm, default_video_seconds: Number(e.target.value) || 5 })
                     }
+                    onBlur={() => {
+                      if (mediaForm.default_video_seconds !== cfg.media.default_video_seconds) {
+                        autoSaveMedia(mediaForm);
+                      }
+                    }}
                   />
                 </div>
               </div>
 
-              <button
-                className="btn btn-primary"
-                disabled={!!busy}
-                onClick={() =>
-                  run("正在保存生图与生视频设置...", async () => {
-                    const res = await api.saveMediaPreferences(mediaForm);
-                    applyDashboard(res.dashboard);
-                    setMediaSaved(true);
-                    notify("ok", res.message, !!res.need_restart_codex);
-                    maybePromptRestart(res);
-                  })
-                }
-              >
-                保存生图与生视频偏好（立即生效）
-              </button>
+              <div style={{ fontSize: 12, color: "#047857" }}>
+                ✅ 修改下拉框、卡片或目录后即自动保存生效（无需再点击保存）。
+              </div>
             </div>
           </>
         )}
@@ -2670,8 +2794,9 @@ export default function App() {
                   <label>默认对话模型</label>
                   <select
                     className="select"
+                    disabled={!!busy}
                     value={defaultChatModel}
-                    onChange={(e) => setDefaultChatModel(e.target.value)}
+                    onChange={(e) => autoSaveBasic(e.target.value, defaultReasoning, autoSyncModels)}
                   >
                     <option value="">（自动选择推荐模型）</option>
                     {(cfg.chat.models || []).map((m) => (
@@ -2685,8 +2810,9 @@ export default function App() {
                   <label>默认思考深度</label>
                   <select
                     className="select"
+                    disabled={!!busy}
                     value={defaultReasoning}
-                    onChange={(e) => setDefaultReasoning(e.target.value)}
+                    onChange={(e) => autoSaveBasic(defaultChatModel, e.target.value, autoSyncModels)}
                   >
                     <option value="low">低（最快响应）</option>
                     <option value="medium">中（日常写代码推荐）</option>
@@ -2696,36 +2822,19 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="field">
+              <div className="field" style={{ marginBottom: 8 }}>
                 <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
                   <input
                     type="checkbox"
+                    disabled={!!busy}
                     checked={autoSyncModels}
-                    onChange={(e) => setAutoSyncModels(e.target.checked)}
+                    onChange={(e) => autoSaveBasic(defaultChatModel, defaultReasoning, e.target.checked)}
                   />
                   每次点「启动 / 重启 Codex」时，自动按对话分组密钥同步最新模型列表
                 </label>
               </div>
-
-              <div className="row">
-                <button
-                  className="btn btn-primary"
-                  disabled={!!busy}
-                  onClick={() =>
-                    run("正在保存设置...", async () => {
-                      const res = await api.saveBasicSettings(
-                        defaultChatModel,
-                        defaultReasoning,
-                        autoSyncModels
-                      );
-                      applyDashboard(res.dashboard);
-                      notify("ok", res.message, !!res.need_restart_codex);
-                      maybePromptRestart(res);
-                    })
-                  }
-                >
-                  保存基础设置
-                </button>
+              <div style={{ fontSize: 12, color: "#047857" }}>
+                ✅ 更改上述选项后会自动保存生效（无需额外点击保存）。
               </div>
             </div>
 
