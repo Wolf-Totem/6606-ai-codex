@@ -2,7 +2,7 @@ name: Sync Latest Official Codex Packages to R2
 
 on:
   schedule:
-    # 每 6 小时自动从微软商店与 OpenAI 官方抓取最新原版 Codex 安装包并同步到 R2 加速桶
+    # 每 6 小时轻量检测微软商店与 OpenAI 官方是否有更新；仅在官方发布新版本时才下载并覆盖同步单一最新版本，版本未变零下载、零上传
     - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
@@ -15,17 +15,316 @@ on:
         required: false
         default: ""
 
+concurrency:
+  group: sync-codex-packages
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
+  # 在 Ubuntu 云机上秒级完成全平台最新版本号检测，并按需同步 macOS（完全摆脱 GitHub macOS arm64 免费节点排队超时）
+  check-and-sync-macos:
+    runs-on: ubuntu-latest
+    outputs:
+      win_need_sync: ${{ steps.sync.outputs.win_need_sync }}
+      win_latest_version: ${{ steps.sync.outputs.win_latest_version }}
+      mac_changed: ${{ steps.sync.outputs.mac_changed }}
+      arm_version: ${{ steps.sync.outputs.arm_version }}
+      arm_filename: ${{ steps.sync.outputs.arm_filename }}
+      arm_sha256: ${{ steps.sync.outputs.arm_sha256 }}
+      arm_size_mb: ${{ steps.sync.outputs.arm_size_mb }}
+      arm_etag: ${{ steps.sync.outputs.arm_etag }}
+      arm_changed: ${{ steps.sync.outputs.arm_changed }}
+      x64_version: ${{ steps.sync.outputs.x64_version }}
+      x64_filename: ${{ steps.sync.outputs.x64_filename }}
+      x64_sha256: ${{ steps.sync.outputs.x64_sha256 }}
+      x64_size_mb: ${{ steps.sync.outputs.x64_size_mb }}
+      x64_etag: ${{ steps.sync.outputs.x64_etag }}
+      x64_changed: ${{ steps.sync.outputs.x64_changed }}
+    steps:
+      - name: Check latest official versions (Win + macOS) & sync macOS to R2 only when newer
+        id: sync
+        env:
+          WIN_URL_INPUT: ${{ github.event.inputs.windows_msix_url }}
+          WIN_VER_INPUT: ${{ github.event.inputs.windows_version }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          mkdir -p pkg-mac
+
+          aws configure set default.s3.max_concurrent_requests 2
+          aws configure set default.s3.multipart_chunksize 32MB
+          aws configure set default.s3.multipart_threshold 64MB
+
+          # 直接通过 S3 API 从 R2 读取权威清单（避免走公开域触发 Cloudflare 拦截或 CDN 缓存延迟）
+          aws s3 cp "s3://${R2_BUCKET}/codex/codex-manifest.json" remote-manifest.json \
+            --region auto --endpoint-url "${R2_ENDPOINT}" 2>/dev/null || echo '{"packages":[]}' > remote-manifest.json
+
+          check_r2_obj() {
+            if aws s3api head-object --bucket "${R2_BUCKET}" --key "codex/$1" --region auto --endpoint-url "${R2_ENDPOINT}" >/dev/null 2>&1; then
+              echo "1"
+            else
+              echo "0"
+            fi
+          }
+          export HAS_WIN_OBJ="$(check_r2_obj ChatGPT-x64.msix)"
+          export HAS_ARM_OBJ="$(check_r2_obj Codex-arm64.dmg)"
+          export HAS_X64_OBJ="$(check_r2_obj Codex-amd64.dmg)"
+
+          python3 - <<'PY'
+          import datetime, hashlib, html, json, os, re, shutil, subprocess, sys, time, urllib.request
+          import xml.etree.ElementTree as ET
+
+          UA = "Mozilla/5.0 (compatible; 6606CodexSync/2.0)"
+
+          def parse_ver_tuple(v):
+              nums = [int(p) for p in re.findall(r"\d+", str(v or ""))]
+              return tuple(nums) if nums else (0,)
+
+          def http_get(url, timeout=25):
+              req = urllib.request.Request(url, headers={"User-Agent": UA})
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return r.read()
+
+          def http_head(url, timeout=20):
+              req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  cl = int(r.headers.get("Content-Length") or 0)
+                  etag = (r.headers.get("ETag") or "").strip().strip('"')
+                  return cl, etag
+
+          def fetch_latest_win_version():
+              cat_url = "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=9PLM9XGG6VKS&market=US&languages=en-US"
+              cat = json.loads(http_get(cat_url, timeout=20))
+              ful = cat["Products"][0]["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["FulfillmentData"]
+              if isinstance(ful, str):
+                  ful = json.loads(ful)
+              wu_cat = ful["WuCategoryId"]
+
+              fe3 = "https://fe3.delivery.mp.microsoft.com/ClientWebService/client.asmx"
+              def post_soap(url, body):
+                  req = urllib.request.Request(
+                      url,
+                      data=body.encode("utf-8"),
+                      headers={"Content-Type": "application/soap+xml; charset=utf-8", "User-Agent": UA},
+                  )
+                  return urllib.request.urlopen(req, timeout=30).read().decode("utf-8", errors="replace")
+
+              now = datetime.datetime.now(datetime.timezone.utc)
+              created = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+              expires = (now + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+              sec_hdr = f'''<o:Security s:mustUnderstand="1" xmlns:o="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+                <u:Timestamp u:Id="_0" xmlns:u="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">
+                  <u:Created>{created}</u:Created><u:Expires>{expires}</u:Expires>
+                </u:Timestamp>
+                <wuws:WindowsUpdateTicketsToken wsu:id="ClientMSA" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:wuws="http://schemas.microsoft.com/msus/2014/10/WindowsUpdateAuthorization">
+                  <TicketType Name="MSA" Version="1.0" Policy="MBI_SSL"/>
+                </wuws:WindowsUpdateTicketsToken>
+              </o:Security>'''
+
+              cookie_xml = f'''<s:Envelope xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+                <s:Header><a:Action s:mustUnderstand="1">http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService/GetCookie</a:Action><a:MessageID>urn:uuid:11111111-1111-1111-1111-111111111111</a:MessageID><a:To s:mustUnderstand="1">{fe3}</a:To>{sec_hdr}</s:Header>
+                <s:Body><GetCookie xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService"><lastChange>2020-01-01T00:00:00Z</lastChange><currentTime>{created}</currentTime><protocolVersion>1.81</protocolVersion></GetCookie></s:Body>
+              </s:Envelope>'''
+              c_resp = post_soap(fe3, cookie_xml)
+              ed = re.search(r"<EncryptedData>(.*?)</EncryptedData>", c_resp).group(1)
+              ex = re.search(r"<Expiration>(.*?)</Expiration>", c_resp).group(1)
+
+              sync_xml = f'''<s:Envelope xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+                <s:Header><a:Action s:mustUnderstand="1">http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService/SyncUpdates</a:Action><a:MessageID>urn:uuid:22222222-2222-2222-2222-222222222222</a:MessageID><a:To s:mustUnderstand="1">{fe3}</a:To>{sec_hdr}</s:Header>
+                <s:Body><SyncUpdates xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService">
+                  <cookie><Expiration>{ex}</Expiration><EncryptedData>{ed}</EncryptedData></cookie>
+                  <parameters>
+                    <ExpressQuery>false</ExpressQuery>
+                    <InstalledNonLeafUpdateIDs><int>1</int><int>2</int><int>3</int><int>11</int><int>19</int><int>2359974</int><int>5169044</int><int>8788830</int><int>23110993</int><int>23110994</int><int>59830006</int><int>59830007</int><int>59830008</int><int>60484010</int><int>62450018</int><int>62450019</int><int>62450020</int><int>98959022</int><int>98959023</int><int>98959024</int><int>98959025</int><int>98959026</int><int>129905029</int><int>130040030</int><int>130040031</int><int>130040032</int><int>130040033</int><int>138372035</int><int>138372036</int><int>139536037</int><int>158941041</int><int>158941042</int><int>158941043</int><int>158941044</int></InstalledNonLeafUpdateIDs>
+                    <SkipSoftwareSync>false</SkipSoftwareSync>
+                    <NeedTwoGroupOutOfScopeUpdates>true</NeedTwoGroupOutOfScopeUpdates>
+                    <FilterAppCategoryIds><CategoryIdentifier><Id>{wu_cat}</Id></CategoryIdentifier></FilterAppCategoryIds>
+                    <TreatAppCategoryIdsAsInstalled>true</TreatAppCategoryIdsAsInstalled>
+                    <AlsoPerformRegularSync>false</AlsoPerformRegularSync>
+                    <ComputerSpec/>
+                    <ExtendedUpdateInfoParameters><XmlUpdateFragmentTypes><XmlUpdateFragmentType>Extended</XmlUpdateFragmentType></XmlUpdateFragmentTypes><Locales><string>en-US</string></Locales></ExtendedUpdateInfoParameters>
+                    <ClientPreferredLanguages><string>en-US</string></ClientPreferredLanguages>
+                    <ProductsParameters><SyncCurrentVersionOnly>false</SyncCurrentVersionOnly><DeviceAttributes>E:BranchReadinessLevel=CBB&amp;CurrentBranch=rs4_release&amp;FlightRing=Retail&amp;OSArchitecture=AMD64&amp;OSVersion=10.0.22631.1&amp;DeviceFamily=Windows.Desktop</DeviceAttributes><CallerAttributes>E:Interactive=1&amp;IsSeeker=1&amp;Acquisition=1&amp;SheddingAware=1&amp;Id=Acquisition%3BMicrosoft.WindowsStore_8wekyb3d8bbwe&amp;</CallerAttributes><Products/></ProductsParameters>
+                  </parameters>
+                </SyncUpdates></s:Body>
+              </s:Envelope>'''
+              s_resp = html.unescape(post_soap(fe3, sync_xml))
+              vers = []
+              for blk in re.findall(r"<UpdateInfo>(.*?)</UpdateInfo>", s_resp, re.S):
+                  mfn = re.search(r'PackageMoniker="(OpenAI\.Codex_([0-9.]+)_x64__[^"]+)"', blk)
+                  if mfn:
+                      vers.append(mfn.group(2))
+              if not vers:
+                  raise RuntimeError("Could not find OpenAI.Codex x64 in Microsoft Store sync")
+              vers.sort(key=parse_ver_tuple, reverse=True)
+              return vers[0]
+
+          def fetch_latest_mac_appcast_version(appcast_url):
+              raw = http_get(appcast_url, timeout=20)
+              root = ET.fromstring(raw)
+              ns = {"sparkle": "http://www.andymatuschak.org/xml-namespaces/sparkle"}
+              vers = []
+              for item in root.findall("./channel/item"):
+                  sv = item.find("sparkle:shortVersionString", ns)
+                  t = item.find("title")
+                  ver = (sv.text if sv is not None and sv.text else (t.text if t is not None and t.text else "")).strip()
+                  if ver:
+                      vers.append(ver)
+              if not vers:
+                  raise RuntimeError(f"No version found in {appcast_url}")
+              vers.sort(key=parse_ver_tuple, reverse=True)
+              return vers[0]
+
+          def upload_to_r2(local_path, r2_name):
+              bucket = os.environ["R2_BUCKET"]
+              endpoint = os.environ["R2_ENDPOINT"]
+              dst = f"s3://{bucket}/codex/{r2_name}"
+              for attempt in range(1, 4):
+                  print(f"Uploading {local_path} -> {dst} (attempt {attempt}/3) ...", flush=True)
+                  r = subprocess.run([
+                      "aws", "s3", "cp", local_path, dst,
+                      "--region", "auto",
+                      "--endpoint-url", endpoint,
+                      "--cache-control", "public, max-age=300",
+                  ])
+                  if r.returncode == 0:
+                      return
+                  time.sleep(5)
+              raise RuntimeError(f"Failed to upload {r2_name} to R2 after 3 attempts")
+
+          remote = json.load(open("remote-manifest.json", encoding="utf-8"))
+          remote_by_key = {}
+          for it in remote.get("packages", []):
+              remote_by_key[(it.get("platform"), it.get("arch"))] = it
+
+          outputs = {}
+
+          # 1. 检测 Windows 最新版（仅 30KB 轻量查询；版本未变时不启动 Windows 云机）
+          win_url_in = os.environ.get("WIN_URL_INPUT", "").strip()
+          win_ver_in = os.environ.get("WIN_VER_INPUT", "").strip()
+          win_remote = remote_by_key.get(("windows", "amd64")) or {}
+          has_win_obj = os.environ.get("HAS_WIN_OBJ") == "1"
+
+          if win_url_in:
+              outputs["win_need_sync"] = "true"
+              outputs["win_latest_version"] = win_ver_in or "latest"
+              print(f"Windows manual URL provided -> will run sync-windows ({outputs['win_latest_version']})")
+          else:
+              win_ver = fetch_latest_win_version()
+              outputs["win_latest_version"] = win_ver
+              if (
+                  has_win_obj
+                  and win_remote.get("version") == win_ver
+                  and "/ChatGPT-x64.msix" in (win_remote.get("url") or "")
+                  and win_remote.get("sha256")
+              ):
+                  outputs["win_need_sync"] = "false"
+                  print(f"[SKIP] Windows Codex v{win_ver} is already latest on R2. No download, no Windows runner needed.")
+              else:
+                  outputs["win_need_sync"] = "true"
+                  print(f"[NEW] Windows Codex update detected: R2={win_remote.get('version')!r} -> latest={win_ver!r}")
+
+          # 2. 在 Ubuntu 上直接检测并按需同步 macOS arm64 + amd64（绝不拉历史旧版，未变零下载）
+          mac_specs = [
+              ("arm", "arm64", "Codex-arm64.dmg", "https://persistent.oaistatic.com/codex-app-prod/appcast.xml", "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg", os.environ.get("HAS_ARM_OBJ") == "1"),
+              ("x64", "amd64", "Codex-amd64.dmg", "https://persistent.oaistatic.com/codex-app-prod/appcast-x64.xml", "https://persistent.oaistatic.com/codex-app-prod/Codex-latest-x64.dmg", os.environ.get("HAS_X64_OBJ") == "1"),
+          ]
+
+          mac_any_changed = False
+          for prefix, arch, r2_name, appcast_url, dmg_url, has_obj in mac_specs:
+              latest_ver = fetch_latest_mac_appcast_version(appcast_url)
+              cl_bytes, etag = http_head(dmg_url)
+              head_mb = round(cl_bytes / (1024 * 1024), 1)
+              rem = remote_by_key.get(("darwin", arch)) or {}
+              rem_ver = rem.get("version") or ""
+              rem_sha = rem.get("sha256") or ""
+              rem_mb = float(rem.get("size_mb") or 0)
+              rem_etag = (rem.get("etag") or "").strip()
+
+              same_ver = (rem_ver == latest_ver)
+              same_size = (head_mb > 0 and abs(rem_mb - head_mb) < 0.2)
+              same_etag = (not rem_etag) or (not etag) or (rem_etag == etag)
+              up_to_date = has_obj and same_ver and same_size and same_etag and bool(rem_sha) and f"/{r2_name}" in (rem.get("url") or "")
+
+              fn = f"Codex-{latest_ver}-macos-{arch}.dmg"
+              if up_to_date:
+                  print(f"[SKIP] macOS {arch} Codex v{latest_ver} ({head_mb} MB, etag={etag}) is already latest on R2. Zero download.")
+                  outputs[f"{prefix}_version"] = latest_ver
+                  outputs[f"{prefix}_filename"] = fn
+                  outputs[f"{prefix}_sha256"] = rem_sha
+                  outputs[f"{prefix}_size_mb"] = str(rem_mb)
+                  outputs[f"{prefix}_etag"] = etag or rem_etag
+                  outputs[f"{prefix}_changed"] = "false"
+                  continue
+
+              print(f"[NEW] macOS {arch} Codex update detected: R2={rem_ver!r}({rem_mb}MB) -> latest={latest_ver!r}({head_mb}MB), downloading latest DMG...", flush=True)
+              local_path = os.path.join("pkg-mac", r2_name)
+              req = urllib.request.Request(dmg_url, headers={"User-Agent": UA})
+              with urllib.request.urlopen(req, timeout=600) as r, open(local_path, "wb") as f:
+                  shutil.copyfileobj(r, f, length=2 * 1024 * 1024)
+
+              actual_bytes = os.path.getsize(local_path)
+              actual_mb = round(actual_bytes / (1024 * 1024), 1)
+              if actual_bytes < 100 * 1024 * 1024:
+                  raise RuntimeError(f"Downloaded {r2_name} too small: {actual_mb} MB")
+
+              # 校验 Apple UDIF DMG 末尾 512 字节 koly 魔数，防止下载到残缺文件或错误页
+              with open(local_path, "rb") as f:
+                  f.seek(-512, os.SEEK_END)
+                  trailer = f.read(4)
+              if trailer != b"koly":
+                  raise RuntimeError(f"Invalid Apple DMG trailer for {r2_name}: {trailer!r}")
+
+              h = hashlib.sha256()
+              with open(local_path, "rb") as f:
+                  for chunk in iter(lambda: f.read(2 * 1024 * 1024), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+
+              if has_obj and digest == rem_sha and f"/{r2_name}" in (rem.get("url") or ""):
+                  print(f"[SKIP UPLOAD] macOS {arch} DMG sha256 unchanged ({digest[:12]}...), skip R2 upload.")
+                  # 仅当版本号文字变化时更新 manifest
+                  changed = (rem_ver != latest_ver)
+              else:
+                  upload_to_r2(local_path, r2_name)
+                  changed = True
+
+              if changed:
+                  mac_any_changed = True
+              outputs[f"{prefix}_version"] = latest_ver
+              outputs[f"{prefix}_filename"] = fn
+              outputs[f"{prefix}_sha256"] = digest
+              outputs[f"{prefix}_size_mb"] = str(actual_mb)
+              outputs[f"{prefix}_etag"] = etag
+              outputs[f"{prefix}_changed"] = "true" if changed else "false"
+              try:
+                  os.remove(local_path)
+              except OSError:
+                  pass
+
+          outputs["mac_changed"] = "true" if mac_any_changed else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for k, v in outputs.items():
+                  out.write(f"{k}={v}\n")
+          PY
+
+  # 仅当 Windows 官方真的发布了更新版本（或手动指定链接）时，才启动 Windows 云机下载、验微软签名并上传 R2
   sync-windows:
+    needs: [check-and-sync-macos]
+    if: needs.check-and-sync-macos.outputs.win_need_sync == 'true'
     runs-on: windows-latest
     outputs:
       version: ${{ steps.fetch.outputs.version }}
       filename: ${{ steps.fetch.outputs.filename }}
       sha256: ${{ steps.fetch.outputs.sha256 }}
       size_mb: ${{ steps.fetch.outputs.size_mb }}
+      changed: ${{ steps.fetch.outputs.changed }}
     steps:
       - name: Fetch latest official Microsoft Store signed Windows Codex MSIX & upload to R2
         id: fetch
@@ -38,7 +337,6 @@ jobs:
           AWS_DEFAULT_REGION: auto
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path pkg-win | Out-Null
@@ -46,6 +344,7 @@ jobs:
           $pyScript = @'
           import datetime, hashlib, html, json, os, re, shutil, urllib.request
 
+          UA = "Mozilla/5.0 (compatible; 6606CodexSync/2.0)"
           win_url_in = os.environ.get("WIN_URL_INPUT", "").strip()
           win_ver_in = os.environ.get("WIN_VER_INPUT", "").strip()
 
@@ -54,7 +353,7 @@ jobs:
               dl_url = win_url_in
           else:
               cat_url = "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=9PLM9XGG6VKS&market=US&languages=en-US"
-              cat = json.loads(urllib.request.urlopen(cat_url, timeout=20).read())
+              cat = json.loads(urllib.request.urlopen(urllib.request.Request(cat_url, headers={"User-Agent": UA}), timeout=20).read())
               ful = cat["Products"][0]["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["FulfillmentData"]
               if isinstance(ful, str):
                   ful = json.loads(ful)
@@ -64,7 +363,7 @@ jobs:
               fe3_sec = fe3 + "/secured"
 
               def post_soap(url, body):
-                  req = urllib.request.Request(url, data=body.encode("utf-8"), headers={"Content-Type": "application/soap+xml; charset=utf-8"})
+                  req = urllib.request.Request(url, data=body.encode("utf-8"), headers={"Content-Type": "application/soap+xml; charset=utf-8", "User-Agent": UA})
                   return urllib.request.urlopen(req, timeout=30).read().decode("utf-8", errors="replace")
 
               now = datetime.datetime.now(datetime.timezone.utc)
@@ -137,27 +436,9 @@ jobs:
               dl_url = urls[0]
 
           filename = f"Codex-{ver}-windows-x64.msix"
-
-          # 版本未变化时直接复用 R2 上已有的安装包，不重复下载与上传（省流量、省 R2 写入次数）
-          r2_base = (os.environ.get("R2_PUBLIC_URL") or "https://dl.6606.ai").rstrip("/")
-          try:
-              remote = json.loads(urllib.request.urlopen(r2_base + "/codex/codex-manifest.json", timeout=20).read())
-          except Exception:
-              remote = {}
-          for it in remote.get("packages", []):
-              if it.get("platform") == "windows" and it.get("arch") == "amd64" and it.get("version") == ver and "/ChatGPT-x64.msix" in (it.get("url") or "") and it.get("sha256"):
-                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-                      out.write(f"version={ver}\n")
-                      out.write(f"filename={filename}\n")
-                      out.write(f"sha256={it['sha256']}\n")
-                      out.write(f"size_mb={it.get('size_mb', 0)}\n")
-                      out.write("skip_upload=true\n")
-                  print(f"Windows Codex v{ver} is already on R2, skip download & upload.")
-                  raise SystemExit(0)
-
           out_path = os.path.join("pkg-win", filename)
-          print("Downloading official Windows MSIX:", filename)
-          with urllib.request.urlopen(dl_url, timeout=600) as r, open(out_path, "wb") as f:
+          print("Downloading latest official Windows MSIX:", filename)
+          with urllib.request.urlopen(urllib.request.Request(dl_url, headers={"User-Agent": UA}), timeout=600) as r, open(out_path, "wb") as f:
               shutil.copyfileobj(r, f, length=2 * 1024 * 1024)
 
           size_mb = round(os.path.getsize(out_path) / (1024 * 1024), 1)
@@ -176,26 +457,25 @@ jobs:
               out.write(f"filename={filename}\n")
               out.write(f"sha256={digest}\n")
               out.write(f"size_mb={size_mb}\n")
-              out.write("skip_upload=false\n")
+              out.write("changed=true\n")
           print(f"Verified Windows MSIX: {filename} ({size_mb} MB, sha256={digest[:12]}...)")
           '@
           $pyScript | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $msix = Get-ChildItem pkg-win\Codex-*-windows-x64.msix -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $msix) { Write-Host "No new Windows package to upload."; exit 0 }
+          if (-not $msix) { throw "Downloaded Windows MSIX file not found" }
 
           # 校验微软/OpenAI 官方数字签名
           $sig = Get-AuthenticodeSignature $msix.FullName
           Write-Host "Authenticode Signature Status: $($sig.Status) | Signer: $($sig.SignerCertificate.Subject)"
           if ($sig.Status -ne "Valid") { throw "MSIX digital signature is not valid: $($sig.Status)" }
 
-          # 降低并发分片数并启用 3 次重试，避免 Cloudflare R2 大文件分片上传偶发 InvalidPart
           aws configure set default.s3.max_concurrent_requests 2
           aws configure set default.s3.multipart_chunksize 32MB
           aws configure set default.s3.multipart_threshold 64MB
 
-          # R2 上每个平台只保留 1 份最新安装包（固定文件名覆盖上传），绝不再堆积历史版本
+          # R2 上每个平台只保留 1 份最新安装包（固定文件名覆盖上传），绝不堆积历史版本
           $name = "ChatGPT-x64.msix"
           $uploaded = $false
           for ($attempt = 1; $attempt -le 3; $attempt++) {
@@ -206,113 +486,14 @@ jobs:
           }
           if (-not $uploaded) { throw "Failed to upload $name to R2 after 3 attempts" }
 
-  sync-macos:
-    runs-on: macos-latest
-    outputs:
-      arm_version: ${{ steps.fetch.outputs.arm_version }}
-      arm_filename: ${{ steps.fetch.outputs.arm_filename }}
-      arm_sha256: ${{ steps.fetch.outputs.arm_sha256 }}
-      arm_size_mb: ${{ steps.fetch.outputs.arm_size_mb }}
-      x64_version: ${{ steps.fetch.outputs.x64_version }}
-      x64_filename: ${{ steps.fetch.outputs.x64_filename }}
-      x64_sha256: ${{ steps.fetch.outputs.x64_sha256 }}
-      x64_size_mb: ${{ steps.fetch.outputs.x64_size_mb }}
-    steps:
-      - name: Fetch latest official OpenAI macOS Codex DMGs & upload to R2
-        id: fetch
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
-        run: |
-          set -euo pipefail
-          mkdir -p pkg-mac
-
-          curl -fSL "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg" -o pkg-mac/Codex-arm64.dmg
-          curl -fSL "https://persistent.oaistatic.com/codex-app-prod/Codex-latest-x64.dmg" -o pkg-mac/Codex-amd64.dmg
-
-          get_dmg_version() {
-            local dmg="$1"
-            local mnt
-            mnt="$(mktemp -d)"
-            hdiutil attach "$dmg" -nobrowse -quiet -mountpoint "$mnt"
-            local ver=""
-            for app in "$mnt"/*.app; do
-              if [ -f "$app/Contents/Info.plist" ]; then
-                ver="$(defaults read "$app/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || true)"
-                break
-              fi
-            done
-            hdiutil detach "$mnt" -quiet || true
-            rmdir "$mnt" 2>/dev/null || true
-            echo "${ver:-latest}"
-          }
-
-          ARM_VER="$(get_dmg_version pkg-mac/Codex-arm64.dmg)"
-          X64_VER="$(get_dmg_version pkg-mac/Codex-amd64.dmg)"
-          ARM_FILE="Codex-${ARM_VER}-macos-arm64.dmg"
-          X64_FILE="Codex-${X64_VER}-macos-amd64.dmg"
-
-          ARM_SHA="$(shasum -a 256 pkg-mac/Codex-arm64.dmg | awk '{print $1}')"
-          X64_SHA="$(shasum -a 256 pkg-mac/Codex-amd64.dmg | awk '{print $1}')"
-          ARM_MB="$(python3 -c "import os; print(round(os.path.getsize('pkg-mac/Codex-arm64.dmg')/(1024*1024), 1))")"
-          X64_MB="$(python3 -c "import os; print(round(os.path.getsize('pkg-mac/Codex-amd64.dmg')/(1024*1024), 1))")"
-
-          # 已在 R2 上且内容完全一致（sha256 相同）的安装包不再重复上传
-          R2_BASE="${R2_PUBLIC_URL:-https://dl.6606.ai}"
-          curl -fsSL "${R2_BASE%/}/codex/codex-manifest.json" -o remote-manifest.json 2>/dev/null || echo '{"packages":[]}' > remote-manifest.json
-          remote_sha() {
-            python3 -c "import json,sys; a=sys.argv[1]; d=json.load(open('remote-manifest.json',encoding='utf-8')); print(next((i.get('sha256') or '' for i in d.get('packages',[]) if i.get('platform')=='darwin' and i.get('arch')==a and ('/Codex-%s.dmg' % a) in (i.get('url') or '')), ''))" "$1" 2>/dev/null || true
-          }
-          REMOTE_ARM_SHA="$(remote_sha arm64)"
-          REMOTE_X64_SHA="$(remote_sha amd64)"
-
-          {
-            echo "arm_version=${ARM_VER}"
-            echo "arm_filename=${ARM_FILE}"
-            echo "arm_sha256=${ARM_SHA}"
-            echo "arm_size_mb=${ARM_MB}"
-            echo "x64_version=${X64_VER}"
-            echo "x64_filename=${X64_FILE}"
-            echo "x64_sha256=${X64_SHA}"
-            echo "x64_size_mb=${X64_MB}"
-          } >> "$GITHUB_OUTPUT"
-
-          brew install awscli >/dev/null 2>&1 || true
-          aws configure set default.s3.max_concurrent_requests 2
-          aws configure set default.s3.multipart_chunksize 32MB
-          aws configure set default.s3.multipart_threshold 64MB
-          # R2 上每个架构只保留 1 份最新安装包（固定文件名覆盖上传），绝不再堆积历史版本
-          TO_UPLOAD=""
-          if [ "$ARM_SHA" != "$REMOTE_ARM_SHA" ]; then TO_UPLOAD="$TO_UPLOAD pkg-mac/Codex-arm64.dmg"; fi
-          if [ "$X64_SHA" != "$REMOTE_X64_SHA" ]; then TO_UPLOAD="$TO_UPLOAD pkg-mac/Codex-amd64.dmg"; fi
-          if [ -z "$TO_UPLOAD" ]; then
-            echo "macOS Codex packages unchanged on R2, skip upload."
-            exit 0
-          fi
-          for f in $TO_UPLOAD; do
-            name="$(basename "$f")"
-            uploaded=0
-            for attempt in 1 2 3; do
-              echo "Uploading ${name} to s3://${R2_BUCKET}/codex/${name} (attempt ${attempt}/3) ..."
-              if aws s3 cp "$f" "s3://${R2_BUCKET}/codex/${name}" --region auto --endpoint-url "${R2_ENDPOINT}" --cache-control "public, max-age=300"; then
-                uploaded=1
-                break
-              fi
-              sleep 5
-            done
-            if [ "$uploaded" -ne 1 ]; then
-              echo "Failed to upload ${name} after 3 attempts"
-              exit 1
-            fi
-          done
-
+  # 仅当至少有一个平台同步了新版本时，才刷新 R2 上的 codex-manifest.json 并清理非最新残留文件
   publish-manifest:
-    needs: [sync-windows, sync-macos]
-    if: always() && (needs.sync-windows.result == 'success' || needs.sync-macos.result == 'success')
+    needs: [check-and-sync-macos, sync-windows]
+    if: >-
+      always() &&
+      needs.check-and-sync-macos.result == 'success' &&
+      (needs.sync-windows.result == 'success' || needs.sync-windows.result == 'skipped') &&
+      (needs.check-and-sync-macos.outputs.mac_changed == 'true' || needs.sync-windows.outputs.changed == 'true')
     runs-on: ubuntu-latest
     steps:
       - name: Update & upload codex-manifest.json to Cloudflare R2
@@ -323,18 +504,23 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
+          WIN_CHANGED: ${{ needs.sync-windows.outputs.changed }}
           WIN_VER: ${{ needs.sync-windows.outputs.version }}
           WIN_FILE: ${{ needs.sync-windows.outputs.filename }}
           WIN_SHA: ${{ needs.sync-windows.outputs.sha256 }}
           WIN_MB: ${{ needs.sync-windows.outputs.size_mb }}
-          ARM_VER: ${{ needs.sync-macos.outputs.arm_version }}
-          ARM_FILE: ${{ needs.sync-macos.outputs.arm_filename }}
-          ARM_SHA: ${{ needs.sync-macos.outputs.arm_sha256 }}
-          ARM_MB: ${{ needs.sync-macos.outputs.arm_size_mb }}
-          X64_VER: ${{ needs.sync-macos.outputs.x64_version }}
-          X64_FILE: ${{ needs.sync-macos.outputs.x64_filename }}
-          X64_SHA: ${{ needs.sync-macos.outputs.x64_sha256 }}
-          X64_MB: ${{ needs.sync-macos.outputs.x64_size_mb }}
+          ARM_CHANGED: ${{ needs.check-and-sync-macos.outputs.arm_changed }}
+          ARM_VER: ${{ needs.check-and-sync-macos.outputs.arm_version }}
+          ARM_FILE: ${{ needs.check-and-sync-macos.outputs.arm_filename }}
+          ARM_SHA: ${{ needs.check-and-sync-macos.outputs.arm_sha256 }}
+          ARM_MB: ${{ needs.check-and-sync-macos.outputs.arm_size_mb }}
+          ARM_ETAG: ${{ needs.check-and-sync-macos.outputs.arm_etag }}
+          X64_CHANGED: ${{ needs.check-and-sync-macos.outputs.x64_changed }}
+          X64_VER: ${{ needs.check-and-sync-macos.outputs.x64_version }}
+          X64_FILE: ${{ needs.check-and-sync-macos.outputs.x64_filename }}
+          X64_SHA: ${{ needs.check-and-sync-macos.outputs.x64_sha256 }}
+          X64_MB: ${{ needs.check-and-sync-macos.outputs.x64_size_mb }}
+          X64_ETAG: ${{ needs.check-and-sync-macos.outputs.x64_etag }}
         run: |
           set -euo pipefail
           aws s3 cp "s3://${R2_BUCKET}/codex/codex-manifest.json" codex-manifest.json --region auto --endpoint-url "${R2_ENDPOINT}" 2>/dev/null || echo '{"updated_at":"","packages":[]}' > codex-manifest.json
@@ -352,19 +538,23 @@ jobs:
           fallback_prefix = "https://www.6606.ai/downloads/codex"
           now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
 
-          # 每个平台/架构只保留 1 个最新版本：R2 上只存固定文件名的最新包，老版本不再保留
-          alias = {("windows", "amd64"): "ChatGPT-x64.msix", ("darwin", "arm64"): "Codex-arm64.dmg", ("darwin", "amd64"): "Codex-amd64.dmg"}
+          # 每个平台/架构只保留 1 个最新版本
+          alias = {
+              ("windows", "amd64"): "ChatGPT-x64.msix",
+              ("darwin", "arm64"): "Codex-arm64.dmg",
+              ("darwin", "amd64"): "Codex-amd64.dmg",
+          }
           current = {}
           for it in data.get("packages", []):
               k = (it.get("platform"), it.get("arch"))
               if k in alias and ("/" + alias[k]) in (it.get("url") or "") and k not in current:
                   current[k] = it
 
-          def upsert(ver, platform, arch, fn, sha, mb, notes):
-              if not ver or not fn or not sha:
+          def upsert_if_changed(changed, ver, platform, arch, fn, sha, mb, notes, etag=""):
+              if changed != "true" or not ver or not fn or not sha:
                   return
               a = alias[(platform, arch)]
-              current[(platform, arch)] = {
+              entry = {
                   "version": ver,
                   "platform": platform,
                   "arch": arch,
@@ -378,10 +568,13 @@ jobs:
                   "is_latest": True,
                   "source_tag": "R2 加速镜像",
               }
+              if etag:
+                  entry["etag"] = etag
+              current[(platform, arch)] = entry
 
-          upsert(os.environ["WIN_VER"], "windows", "amd64", os.environ["WIN_FILE"], os.environ["WIN_SHA"], os.environ["WIN_MB"], "Windows x64 微软商店官方签名原版离线包（优先 R2 下载，失败自动切服务器）")
-          upsert(os.environ["ARM_VER"], "darwin", "arm64", os.environ["ARM_FILE"], os.environ["ARM_SHA"], os.environ["ARM_MB"], "Apple Silicon (M1/M2/M3/M4) 官方原版安装包（优先 R2 下载，失败自动切服务器）")
-          upsert(os.environ["X64_VER"], "darwin", "amd64", os.environ["X64_FILE"], os.environ["X64_SHA"], os.environ["X64_MB"], "Intel Mac 官方原版安装包（优先 R2 下载，失败自动切服务器）")
+          upsert_if_changed(os.environ.get("WIN_CHANGED"), os.environ.get("WIN_VER"), "windows", "amd64", os.environ.get("WIN_FILE"), os.environ.get("WIN_SHA"), os.environ.get("WIN_MB"), "Windows x64 微软商店官方签名原版离线包（优先 R2 下载，失败自动切服务器）")
+          upsert_if_changed(os.environ.get("ARM_CHANGED"), os.environ.get("ARM_VER"), "darwin", "arm64", os.environ.get("ARM_FILE"), os.environ.get("ARM_SHA"), os.environ.get("ARM_MB"), "Apple Silicon (M1/M2/M3/M4) 官方原版安装包（优先 R2 下载，失败自动切服务器）", os.environ.get("ARM_ETAG", ""))
+          upsert_if_changed(os.environ.get("X64_CHANGED"), os.environ.get("X64_VER"), "darwin", "amd64", os.environ.get("X64_FILE"), os.environ.get("X64_SHA"), os.environ.get("X64_MB"), "Intel Mac 官方原版安装包（优先 R2 下载，失败自动切服务器）", os.environ.get("X64_ETAG", ""))
 
           data["updated_at"] = now
           data["packages"] = [current[k] for k in sorted(current.keys())]
@@ -407,7 +600,6 @@ jobs:
         run: |
           set -euo pipefail
           KEEP="ChatGPT-x64.msix Codex-arm64.dmg Codex-amd64.dmg codex-manifest.json"
-          # 安全闸：3 个最新安装包必须都已在 R2 上，才允许清理，避免同步失败时误删导致用户无包可下
           for k in ChatGPT-x64.msix Codex-arm64.dmg Codex-amd64.dmg; do
             if ! aws s3api head-object --bucket "${R2_BUCKET}" --key "codex/${k}" --region auto --endpoint-url "${R2_ENDPOINT}" >/dev/null 2>&1; then
               echo "Safety gate: codex/${k} not found on R2, skip pruning."
