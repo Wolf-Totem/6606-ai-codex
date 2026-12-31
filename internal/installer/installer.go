@@ -132,8 +132,17 @@ func TargetOfflineSavePath() string {
 	}
 
 	tryDirs := make([]string, 0, 3)
+	if runtime.GOOS == "darwin" {
+		// macOS 从 .app/Contents/MacOS 启动时优先保存到 ~/Downloads，避免把 600MB 镜像塞进 .app 包内部
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			tryDirs = append(tryDirs, filepath.Join(home, "Downloads"))
+		}
+	}
 	if exe, err := os.Executable(); err == nil {
-		tryDirs = append(tryDirs, filepath.Dir(exe))
+		exeDir := filepath.Dir(exe)
+		if !(runtime.GOOS == "darwin" && strings.Contains(filepath.ToSlash(exeDir), ".app/Contents/MacOS")) {
+			tryDirs = append(tryDirs, exeDir)
+		}
 	}
 	if wd, err := os.Getwd(); err == nil {
 		tryDirs = append(tryDirs, wd)

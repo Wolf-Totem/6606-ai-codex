@@ -1989,14 +1989,14 @@ export default function App() {
                 </div>
                 <p className="step-desc">
                   {isMacOS
-                    ? "支持从定时自动同步的官方版本库直接下载最新 macOS .dmg 安装包并自动挂载弹出，把里面的 Codex.app 拖进「应用程序」即可。"
+                    ? "支持从定时自动同步的官方版本库直接下载最新 macOS .dmg 安装包并自动挂载弹出，把里面的 ChatGPT.app（新版 Codex 已更名为 ChatGPT 图标，或旧版 Codex.app）拖进「应用程序」即可。"
                     : "支持从定时自动同步的官方版本库按版本下载到当前目录并自动弹出安装窗口，也支持通过微软商店 / 官方直链安装。"}
                 </p>
                 <ol className="step-detail-list">
                   <li>点击下方 <strong>「打开安装包与版本中心」</strong>，选择最新版（或你想装的指定版本）点下载。</li>
                   <li>
                     {isMacOS
-                      ? "顶部会出现「下载 Codex 中.....」实时进度条，下载完自动挂载打开 .dmg 窗口，把 Codex.app 拖进右侧「应用程序」文件夹即可。"
+                      ? "顶部会出现「下载 Codex 中.....」实时进度条，下载完自动挂载打开 .dmg 窗口，把里面的 ChatGPT（或旧版 Codex）图标拖进右侧「应用程序」文件夹即可。"
                       : "顶部会出现「下载 Codex 中.....」实时进度条，下载完自动为您打开官方安装窗口，您点一下「安装」即可。"}
                   </li>
                   <li>装完回到本软件点右上角 <strong>「刷新状态」</strong>，变绿后进入第二步！</li>

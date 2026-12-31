@@ -12,36 +12,138 @@ import (
 	"strings"
 )
 
+func convertPlistToXML(ctx context.Context) func(string) []byte {
+	return func(plistPath string) []byte {
+		out, err := exec.CommandContext(ctx, "/usr/bin/plutil", "-convert", "xml1", "-o", "-", plistPath).Output()
+		if err != nil {
+			return nil
+		}
+		return out
+	}
+}
+
+func macAppSearchDirs() []string {
+	dirs := []string{"/Applications"}
+	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+		dirs = append(dirs, filepath.Join(home, "Applications"))
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		dirs = append(dirs, filepath.Join(home, "Applications"))
+	}
+	return dirs
+}
+
+// findSpotlightOfficialCodexApps 通过 macOS Spotlight 索引查找安装在非标准目录（如桌面、下载或子目录）的 com.openai.codex。
+// 会自动排除挂载中的 /Volumes/ 安装镜像和废纸篓，避免把尚未拖入应用程序的 DMG 误判成已安装。
+func findSpotlightOfficialCodexApps(ctx context.Context) []macAppInfo {
+	out, err := exec.CommandContext(ctx, "/usr/bin/mdfind", `kMDItemCFBundleIdentifier == 'com.openai.codex'`).Output()
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	reader := convertPlistToXML(ctx)
+	seen := make(map[string]struct{})
+	var res []macAppInfo
+	for _, line := range strings.Split(string(out), "\n") {
+		p := filepath.Clean(strings.TrimSpace(line))
+		if p == "" || !strings.HasSuffix(strings.ToLower(p), ".app") {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		if info, ok := inspectMacAppBundle(p, reader); ok && info.IsOfficial {
+			res = append(res, info)
+		}
+	}
+	return res
+}
+
+// findOfficialDarwinCodexApp 按「标准目录直查 -> 标准目录全量扫描 -> Spotlight 兜底」查找本机官方原版 Codex
+// （同时兼容新版 ChatGPT.app 与旧版 Codex.app，均以 com.openai.codex 身份证精准识别）。
+func findOfficialDarwinCodexApp(ctx context.Context) (macAppInfo, bool) {
+	reader := convertPlistToXML(ctx)
+	dirs := macAppSearchDirs()
+
+	// 1. 优先快查最常见路径（兼容新版 ChatGPT.app 与旧版 Codex.app）
+	for _, dir := range dirs {
+		for _, name := range []string{"Codex.app", "ChatGPT.app"} {
+			if info, ok := inspectMacAppBundle(filepath.Join(dir, name), reader); ok && info.IsOfficial {
+				return info, true
+			}
+		}
+	}
+
+	// 2. 扫描应用程序目录下可能被用户改名或带序号的 .app（如 ChatGPT 2.app）
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !isMacCandidateAppFilename(e.Name()) {
+				continue
+			}
+			if info, ok := inspectMacAppBundle(filepath.Join(dir, e.Name()), reader); ok && info.IsOfficial {
+				return info, true
+			}
+		}
+	}
+
+	// 3. Spotlight 兜底（用户把官方应用放在 ~/Desktop、子文件夹等位置时也能识别）
+	if spots := findSpotlightOfficialCodexApps(ctx); len(spots) > 0 {
+		return spots[0], true
+	}
+
+	return macAppInfo{}, false
+}
+
+func findDarwinGlobalCodexCLI() string {
+	if p, err := exec.LookPath("codex"); err == nil && !strings.Contains(p, ".app/") {
+		return p
+	}
+	// macOS 图形界面启动的 .app 通常缺少 Homebrew PATH，补充常见全局 CLI 路径
+	for _, cand := range []string{"/opt/homebrew/bin/codex", "/usr/local/bin/codex"} {
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func isDarwinCodexRunning(ctx context.Context, info macAppInfo, foundOfficial bool) bool {
+	if foundOfficial && info.Path != "" {
+		pattern := filepath.Join(info.Path, "Contents", "MacOS") + "/"
+		if info.Executable != "" {
+			pattern = filepath.Join(info.Path, "Contents", "MacOS", info.Executable)
+		}
+		if exec.CommandContext(ctx, "/usr/bin/pgrep", "-f", pattern).Run() == nil {
+			return true
+		}
+	}
+	if exec.CommandContext(ctx, "/usr/bin/pgrep", "-ix", "Codex").Run() == nil {
+		return true
+	}
+	return false
+}
+
 func Detect(ctx context.Context) CodexStatus {
 	st := CodexStatus{
 		Platform:           "darwin",
 		OfflinePackagePath: FindOfflinePackage(),
 	}
-	for _, appPath := range []string{"/Applications/Codex.app", filepath.Join(os.Getenv("HOME"), "Applications", "Codex.app")} {
-		if fi, err := os.Stat(appPath); err == nil && fi.IsDir() {
-			st.Installed = true
-			st.InstallPath = appPath
-			if out, err := exec.CommandContext(ctx, "/usr/bin/defaults", "read", filepath.Join(appPath, "Contents", "Info.plist"), "CFBundleShortVersionString").Output(); err == nil {
-				st.Version = strings.TrimSpace(string(out))
-			}
-			for _, rel := range []string{"Contents/Resources/codex", "Contents/MacOS/codex"} {
-				p := filepath.Join(appPath, rel)
-				if _, err := os.Stat(p); err == nil {
-					st.CodexCLIPath = p
-					break
-				}
-			}
-			break
-		}
+
+	officialInfo, foundOfficial := findOfficialDarwinCodexApp(ctx)
+	if foundOfficial {
+		st.Installed = true
+		st.InstallPath = officialInfo.Path
+		st.Version = officialInfo.Version
+		st.CodexCLIPath = officialInfo.CLIPath
 	}
 	if st.CodexCLIPath == "" {
-		if p, err := exec.LookPath("codex"); err == nil {
-			st.CodexCLIPath = p
-		}
+		st.CodexCLIPath = findDarwinGlobalCodexCLI()
 	}
-	if err := exec.CommandContext(ctx, "/usr/bin/pgrep", "-ix", "Codex").Run(); err == nil {
-		st.Running = true
-	}
+	st.Running = isDarwinCodexRunning(ctx, officialInfo, foundOfficial)
+
 	all := ScanAllCodexInstallations(ctx)
 	st.AllInstallations = all
 	for _, it := range all {
@@ -135,21 +237,47 @@ func OpenStoreInstall(ctx context.Context) error {
 }
 
 func StopRunningCodex(ctx context.Context) error {
-	// 先发正常退出信号，防止触发重启机制
+	officialInfo, foundOfficial := findOfficialDarwinCodexApp(ctx)
+
+	// 1. 先按官方 Bundle ID（com.openai.codex）温和退出，同时兼容旧版 Codex 名称；绝不误杀普通版 ChatGPT（com.openai.chat）
+	_ = exec.CommandContext(ctx, "/usr/bin/osascript", "-e", `tell application id "com.openai.codex" to quit`).Run()
 	_ = exec.CommandContext(ctx, "/usr/bin/osascript", "-e", `tell application "Codex" to quit`).Run()
-	_ = exec.CommandContext(ctx, "/bin/sh", "-c", `
+
+	bundlePattern := ""
+	if foundOfficial && officialInfo.Path != "" {
+		bundlePattern = filepath.Join(officialInfo.Path, "Contents") + "/"
+	}
+
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `
+BUNDLE_PAT="$1"
+is_alive() {
+  if [ -n "$BUNDLE_PAT" ] && pgrep -f "$BUNDLE_PAT" >/dev/null 2>&1; then
+    return 0
+  fi
+  if pgrep -ix "Codex" >/dev/null 2>&1 || pgrep -x "codex" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
 for i in 1 2 3 4 5 6 7 8; do
-  if ! pgrep -ix "Codex" >/dev/null 2>&1 && ! pgrep -x "codex" >/dev/null 2>&1; then
+  if ! is_alive; then
     exit 0
   fi
   sleep 0.25
 done
+if [ -n "$BUNDLE_PAT" ]; then
+  pkill -TERM -f "$BUNDLE_PAT" 2>/dev/null || true
+fi
 pkill -TERM -ix "Codex" 2>/dev/null || true
 pkill -TERM -x "codex" 2>/dev/null || true
 sleep 0.5
+if [ -n "$BUNDLE_PAT" ]; then
+  pkill -KILL -f "$BUNDLE_PAT" 2>/dev/null || true
+fi
 pkill -KILL -ix "Codex" 2>/dev/null || true
 pkill -KILL -x "codex" 2>/dev/null || true
-`).Run()
+`, "stop-codex", bundlePattern)
+	_ = cmd.Run()
 	return nil
 }
 
@@ -158,7 +286,11 @@ func InstallOrUpdateViaWinget(_ context.Context) (string, error) {
 }
 
 func LaunchOfficialCodex(ctx context.Context) error {
-	return exec.CommandContext(ctx, "/usr/bin/open", "-a", "Codex").Start()
+	if info, ok := findOfficialDarwinCodexApp(ctx); ok && info.Path != "" {
+		return exec.CommandContext(ctx, "/usr/bin/open", "-a", info.Path).Start()
+	}
+	// 兜底直接按官方 Bundle ID 拉起（兼容 ChatGPT.app 与 Codex.app）
+	return exec.CommandContext(ctx, "/usr/bin/open", "-b", macOfficialCodexBundleID).Start()
 }
 
 // LaunchInstallerFile 自动打开下载好的官方 .dmg 离线安装包，交给用户拖入应用程序完成安装。
@@ -169,46 +301,54 @@ func LaunchInstallerFile(ctx context.Context, pkgPath string) error {
 	return exec.CommandContext(ctx, "/usr/bin/open", pkgPath).Start()
 }
 
-// ScanAllCodexInstallations 扫描 macOS 上全部已安装的 Codex.app、其他魔改版 .app 以及命令行 CLI。
+// ScanAllCodexInstallations 扫描 macOS 上全部已安装的官方 Codex（兼容新版 ChatGPT.app 与旧版 Codex.app）、
+// 其他第三方变体 .app 以及全局命令行 CLI；普通版 ChatGPT（com.openai.chat）会被精确跳过。
 func ScanAllCodexInstallations(ctx context.Context) []InstalledCodexItem {
 	out := make([]InstalledCodexItem, 0, 4)
-	appDirs := []string{"/Applications", filepath.Join(os.Getenv("HOME"), "Applications")}
-	for _, dir := range appDirs {
+	seenPaths := make(map[string]struct{})
+	reader := convertPlistToXML(ctx)
+
+	addApp := func(info macAppInfo) {
+		clean := filepath.Clean(info.Path)
+		if _, dup := seenPaths[clean]; dup {
+			return
+		}
+		seenPaths[clean] = struct{}{}
+		kind := "其他/第三方 macOS 应用"
+		if info.IsOfficial {
+			kind = "macOS 官方原版应用"
+		}
+		out = append(out, InstalledCodexItem{
+			Name:       formatMacCodexDisplayName(info),
+			Version:    info.Version,
+			Kind:       kind,
+			Identifier: clean,
+			Location:   clean,
+			IsOfficial: info.IsOfficial,
+		})
+	}
+
+	for _, dir := range macAppSearchDirs() {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
 		for _, e := range entries {
-			name := e.Name()
-			low := strings.ToLower(name)
-			if !strings.HasSuffix(low, ".app") || !strings.Contains(low, "codex") {
+			if !isMacCandidateAppFilename(e.Name()) {
 				continue
 			}
-			// 排除本管家与启动器自身
-			if strings.Contains(low, "6606codex") || strings.Contains(low, "codexlauncher") || strings.Contains(low, "codexagent") {
-				continue
+			if info, ok := inspectMacAppBundle(filepath.Join(dir, e.Name()), reader); ok && info.IsCodexRelated {
+				addApp(info)
 			}
-			full := filepath.Join(dir, name)
-			ver := ""
-			if b, err := exec.CommandContext(ctx, "/usr/bin/defaults", "read", filepath.Join(full, "Contents", "Info.plist"), "CFBundleShortVersionString").Output(); err == nil {
-				ver = strings.TrimSpace(string(b))
-			}
-			isOfficial := name == "Codex.app"
-			kind := "其他/第三方 macOS 应用"
-			if isOfficial {
-				kind = "macOS 官方原版应用"
-			}
-			out = append(out, InstalledCodexItem{
-				Name:       strings.TrimSuffix(name, ".app"),
-				Version:    ver,
-				Kind:       kind,
-				Identifier: full,
-				Location:   full,
-				IsOfficial: isOfficial,
-			})
 		}
 	}
-	if p, err := exec.LookPath("codex"); err == nil && !strings.Contains(p, ".app/") {
+
+	// 补充 Spotlight 索引里发现的官方 com.openai.codex（若装在标准应用程序目录以外）
+	for _, info := range findSpotlightOfficialCodexApps(ctx) {
+		addApp(info)
+	}
+
+	if p := findDarwinGlobalCodexCLI(); p != "" {
 		out = append(out, InstalledCodexItem{
 			Name:       "codex CLI",
 			Kind:       "命令行 CLI 版",
@@ -220,7 +360,7 @@ func ScanAllCodexInstallations(ctx context.Context) []InstalledCodexItem {
 	return out
 }
 
-// UninstallAllCodex 彻底卸载 macOS 上全部 Codex 应用、CLI 与缓存目录。
+// UninstallAllCodex 彻底卸载 macOS 上全部 Codex 应用（含新版 ChatGPT.app com.openai.codex）、CLI 与缓存目录。
 func UninstallAllCodex(ctx context.Context, deepClean bool) (*UninstallReport, error) {
 	report := &UninstallReport{
 		RemovedItems: make([]string, 0, 8),
@@ -243,9 +383,13 @@ func UninstallAllCodex(ctx context.Context, deepClean bool) (*UninstallReport, e
 	}
 
 	home := os.Getenv("HOME")
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
 	if home != "" {
 		cachePatterns := []string{
 			filepath.Join(home, "Library", "Application Support", "Codex"),
+			filepath.Join(home, "Library", "Application Support", "com.openai.codex"),
 			filepath.Join(home, "Library", "Logs", "Codex"),
 			filepath.Join(home, "Library", "Caches", "com.openai.codex*"),
 			filepath.Join(home, "Library", "Preferences", "com.openai.codex*.plist"),
