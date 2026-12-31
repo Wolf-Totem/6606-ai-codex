@@ -293,12 +293,33 @@ func LaunchOfficialCodex(ctx context.Context) error {
 	return exec.CommandContext(ctx, "/usr/bin/open", "-b", macOfficialCodexBundleID).Start()
 }
 
-// LaunchInstallerFile 自动打开下载好的官方 .dmg 离线安装包，交给用户拖入应用程序完成安装。
+// LaunchInstallerFile 自动挂载并打开下载好的官方 .dmg 离线安装包，同时激活访达（Finder）将其强行置顶到屏幕最前，
+// 避免 DMG 已挂载过或窗口被挡在后面导致用户以为没有弹出。
 func LaunchInstallerFile(ctx context.Context, pkgPath string) error {
 	if _, err := os.Stat(pkgPath); err != nil {
 		return fmt.Errorf("未找到离线安装包: %s", pkgPath)
 	}
-	return exec.CommandContext(ctx, "/usr/bin/open", pkgPath).Start()
+	_ = exec.CommandContext(ctx, "/usr/bin/xattr", "-d", "com.apple.quarantine", pkgPath).Run()
+
+	if strings.HasSuffix(strings.ToLower(pkgPath), ".dmg") {
+		if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "attach", "-noverify", "-plist", pkgPath).Output(); err == nil {
+			if vol := parseDarwinDMGMountPoint(out); vol != "" {
+				if oerr := exec.CommandContext(ctx, "/usr/bin/open", vol).Run(); oerr == nil {
+					_ = exec.CommandContext(ctx, "/usr/bin/osascript", "-e", `tell application "Finder" to activate`).Run()
+					return nil
+				}
+			}
+		}
+	}
+
+	if err := exec.CommandContext(ctx, "/usr/bin/open", pkgPath).Run(); err != nil {
+		// 兜底在访达中高亮显示下载好的安装包，方便用户直接双击
+		_ = exec.CommandContext(ctx, "/usr/bin/open", "-R", pkgPath).Run()
+		_ = exec.CommandContext(ctx, "/usr/bin/osascript", "-e", `tell application "Finder" to activate`).Run()
+		return err
+	}
+	_ = exec.CommandContext(ctx, "/usr/bin/osascript", "-e", `tell application "Finder" to activate`).Run()
+	return nil
 }
 
 // ScanAllCodexInstallations 扫描 macOS 上全部已安装的官方 Codex（兼容新版 ChatGPT.app 与旧版 Codex.app）、

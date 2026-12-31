@@ -137,3 +137,35 @@ func TestIsExcludedMacAppPath(t *testing.T) {
 		t.Fatal("/Applications/ChatGPT.app must NOT be excluded")
 	}
 }
+
+func TestParseDarwinDMGMountPoint(t *testing.T) {
+	sample := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>system-entities</key>
+	<array>
+		<dict>
+			<key>content-hint</key>
+			<string>GUID_partition_scheme</string>
+			<key>dev-entry</key>
+			<string>/dev/disk4</string>
+		</dict>
+		<dict>
+			<key>content-hint</key>
+			<string>Apple_HFS</string>
+			<key>dev-entry</key>
+			<string>/dev/disk4s1</string>
+			<key>mount-point</key>
+			<string>/Volumes/ChatGPT Installer</string>
+		</dict>
+	</array>
+</dict>
+</plist>`)
+	if got := parseDarwinDMGMountPoint(sample); got != "/Volumes/ChatGPT Installer" {
+		t.Fatalf("expected /Volumes/ChatGPT Installer, got %q", got)
+	}
+	if got := parseDarwinDMGMountPoint([]byte("<plist></plist>")); got != "" {
+		t.Fatalf("expected empty mount point, got %q", got)
+	}
+}

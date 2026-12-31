@@ -6,8 +6,20 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+var dmgMountPointRe = regexp.MustCompile(`<key>mount-point</key>\s*<string>([^<]+)</string>`)
+
+// parseDarwinDMGMountPoint 从 `hdiutil attach -plist` XML 输出中提取已挂载的卷路径（如 /Volumes/ChatGPT Installer）。
+func parseDarwinDMGMountPoint(plistXML []byte) string {
+	m := dmgMountPointRe.FindSubmatch(plistXML)
+	if len(m) < 2 {
+		return ""
+	}
+	return strings.TrimSpace(string(m[1]))
+}
 
 const macOfficialCodexBundleID = "com.openai.codex"
 

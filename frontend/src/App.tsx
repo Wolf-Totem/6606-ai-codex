@@ -3755,11 +3755,34 @@ export default function App() {
             </div>
 
             {updateProgress && (
-              <div className="download-box" style={{ marginBottom: 14 }}>
+              <div
+                className="download-box"
+                style={{
+                  marginBottom: 14,
+                  background: updateProgress.status === "done" ? "#f0fdf4" : undefined,
+                  borderColor: updateProgress.status === "done" ? "#86efac" : undefined,
+                }}
+              >
                 <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
-                  <strong style={{ color: "#1d4ed8", fontSize: 13.5 }}>{updateProgress.message}</strong>
-                  <span style={{ fontSize: 12, color: "#1e40af", fontWeight: 700, flexShrink: 0 }}>
-                    {updateProgress.status === "verifying" || updateProgress.status === "applying"
+                  <strong
+                    style={{
+                      color: updateProgress.status === "done" ? "#166534" : "#1d4ed8",
+                      fontSize: 13.5,
+                    }}
+                  >
+                    {updateProgress.message}
+                  </strong>
+                  <span
+                    style={{
+                      fontSize: 12,
+                      color: updateProgress.status === "done" ? "#15803d" : "#1e40af",
+                      fontWeight: 700,
+                      flexShrink: 0,
+                    }}
+                  >
+                    {updateProgress.status === "done" ||
+                    updateProgress.status === "verifying" ||
+                    updateProgress.status === "applying"
                       ? "100%"
                       : updateProgress.percent > 0
                       ? `${updateProgress.percent.toFixed(1)}%`
@@ -3781,7 +3804,9 @@ export default function App() {
                     className="progress-fill"
                     style={{
                       width: `${
-                        updateProgress.status === "verifying" || updateProgress.status === "applying"
+                        updateProgress.status === "done" ||
+                        updateProgress.status === "verifying" ||
+                        updateProgress.status === "applying"
                           ? 100
                           : Math.max(5, updateProgress.percent)
                       }%`,
