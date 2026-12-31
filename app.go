@@ -294,6 +294,8 @@ type SiteView struct {
 	SiteURL                 string                  `json:"site_url"`
 	DocsURL                 string                  `json:"docs_url"`
 	TurnstileCheck          bool                    `json:"turnstile_check"`
+	GeetestCheck            bool                    `json:"geetest_check"`
+	GeetestCaptchaID        string                  `json:"geetest_captcha_id"`
 	BrowserAuthReady        bool                    `json:"browser_auth_ready"`
 	RegisterEnabled         bool                    `json:"register_enabled"`
 	PasswordRegisterEnabled bool                    `json:"password_register_enabled"`
@@ -573,6 +575,7 @@ type AutoProvisionResult struct {
 	Skipped          []string            `json:"skipped,omitempty"`
 	Warnings         []string            `json:"warnings,omitempty"`
 	UsedCloudConfig  bool                `json:"used_cloud_config"`
+	NeedManualLogin  bool                `json:"need_manual_login,omitempty"`
 	Message          string              `json:"message"`
 	NeedRestartCodex bool                `json:"need_restart_codex,omitempty"`
 	RestartReason    string              `json:"restart_reason,omitempty"`
@@ -628,6 +631,8 @@ func (a *App) GetDashboard() DashboardState {
 
 	turnstileOn, browserReady := a.getSiteAuthCapabilities()
 	siteSt := a.getSiteStatusInfo()
+	geetestOn := false
+	geetestCaptchaID := ""
 	registerEnabled := true
 	passwordRegisterEnabled := true
 	emailVerification := true
@@ -635,6 +640,8 @@ func (a *App) GetDashboard() DashboardState {
 	currencySymbol := "¥"
 	quotaDisplayType := "CNY"
 	if siteSt != nil {
+		geetestOn = siteSt.GeetestCheck && strings.TrimSpace(siteSt.GeetestCaptchaID) != ""
+		geetestCaptchaID = strings.TrimSpace(siteSt.GeetestCaptchaID)
 		registerEnabled = siteSt.RegisterEnabled
 		passwordRegisterEnabled = siteSt.PasswordRegisterEnabled
 		emailVerification = siteSt.EmailVerification
@@ -662,6 +669,8 @@ func (a *App) GetDashboard() DashboardState {
 			SiteURL:                 prof.SiteURL,
 			DocsURL:                 prof.DocsURL,
 			TurnstileCheck:          turnstileOn,
+			GeetestCheck:            geetestOn,
+			GeetestCaptchaID:        geetestCaptchaID,
 			BrowserAuthReady:        browserReady,
 			RegisterEnabled:         registerEnabled,
 			PasswordRegisterEnabled: passwordRegisterEnabled,
@@ -952,10 +961,19 @@ func (a *App) AutoProvisionMissingKeys() (*AutoProvisionResult, error) {
 }
 
 func (a *App) Login6606(username, password string) (*api6606.LoginResult, error) {
+	return a.Login6606WithCaptcha(username, password, api6606.CaptchaPayload{})
+}
+
+func (a *App) Login6606WithCaptcha(username, password string, captcha api6606.CaptchaPayload) (*api6606.LoginResult, error) {
 	if a.edition == config.EditionAgent && !config.GetActiveProfile().AgentConfigured {
 		return nil, errors.New("请先在程序同目录的 site.json 中填写站点域名")
 	}
-	res, err := a.client.Login(a.bgCtx(), username, password)
+	ctx := a.bgCtx()
+	st := a.ensureSiteStatus(ctx)
+	if st != nil && st.GeetestCheck && !captcha.HasGeetest() {
+		return nil, errors.New("请先完成下方的「极验人机验证」滑块/点击校验，再点登录")
+	}
+	res, err := a.client.LoginWithCaptcha(ctx, username, password, &captcha)
 	if err != nil {
 		a.pendingLoginPass = ""
 		return nil, err
@@ -965,8 +983,8 @@ func (a *App) Login6606(username, password string) (*api6606.LoginResult, error)
 		return res, nil
 	}
 	a.pendingLoginPass = ""
-	a.ensureSiteStatus(a.bgCtx())
-	if fullUser, uerr := a.client.GetSelf(a.bgCtx()); uerr == nil && fullUser != nil {
+	a.ensureSiteStatus(ctx)
+	if fullUser, uerr := a.client.GetSelf(ctx); uerr == nil && fullUser != nil {
 		res.User = *fullUser
 	}
 	cfg, _ := config.Load()
@@ -1199,9 +1217,11 @@ func (a *App) TryAutoLogin() AutoLoginResult {
 			loggedUser = u
 		}
 	}
-	// 3. 若会话已过期且站点未开 Turnstile 且本地加密存有密码，自动静默重新登录刷新会话
+	// 3. 若会话已过期且站点未开 Turnstile/极验 且本地加密存有密码，自动静默重新登录刷新会话
 	turnstileOn, _ := a.getSiteAuthCapabilities()
-	if loggedUser == nil && !turnstileOn && strings.TrimSpace(cred.Password) != "" {
+	st := a.getSiteStatusInfo()
+	geetestOn := st != nil && st.GeetestCheck
+	if loggedUser == nil && !turnstileOn && !geetestOn && strings.TrimSpace(cred.Password) != "" {
 		freshClient := api6606.NewClientForSite(a.client.SiteURL)
 		if loginRes, lerr := freshClient.Login(ctx, cred.Username, cred.Password); lerr == nil && loginRes != nil && !loginRes.Need2FA && loginRes.User.ID > 0 {
 			a.client = freshClient
@@ -1319,39 +1339,61 @@ func (a *App) RefreshAccountBalance() (*ActionResult, error) {
 	}, nil
 }
 
-// SendRegisterEmailCode 发送注册邮箱验证码（仅在站点未开启 Cloudflare Turnstile 人机验证时支持端内直发）。
+// SendRegisterEmailCode 发送注册邮箱验证码（无验证码模式）。
 func (a *App) SendRegisterEmailCode(email string) (*ActionResult, error) {
+	return a.SendRegisterEmailCodeWithCaptcha(email, api6606.CaptchaPayload{})
+}
+
+// SendRegisterEmailCodeWithCaptcha 发送注册邮箱验证码（原生支持极验 4.0 人机验证；开启 Turnstile 时引导网页注册）。
+func (a *App) SendRegisterEmailCodeWithCaptcha(email string, captcha api6606.CaptchaPayload) (*ActionResult, error) {
 	if a.edition == config.EditionAgent && !config.GetActiveProfile().AgentConfigured {
 		return nil, errors.New("请先在程序同目录的 site.json 中填写站点域名")
 	}
 	ctx := a.bgCtx()
 	st := a.ensureSiteStatus(ctx)
 	if st != nil && st.TurnstileCheck {
-		return nil, errors.New("当前站点已开启人机验证，请点「去网页免费注册」完成注册后再回到软件登录")
+		return nil, errors.New("当前站点已开启 Cloudflare 人机验证，请点「去网页免费注册」完成注册后再回到软件登录")
 	}
-	if err := a.client.SendRegisterEmailCode(ctx, email); err != nil {
+	if st != nil && st.GeetestCheck && !captcha.HasGeetest() {
+		return nil, errors.New("请先完成下方的「极验安全验证」，再点击发送邮箱验证码")
+	}
+	if err := a.client.SendRegisterEmailCodeWithCaptcha(ctx, email, &captcha); err != nil {
 		return nil, err
+	}
+	msg := "验证码已发送至你的邮箱（如 1 分钟内未收到请检查垃圾箱，或确认该邮箱尚未注册过）。"
+	if st != nil && st.GeetestCheck {
+		msg += " 极验验证已自动重置，填好邮箱验证码后再点一次验证即可提交注册。"
 	}
 	return &ActionResult{
 		Success:   true,
-		Message:   "验证码已发送至你的邮箱（如 1 分钟内未收到请检查垃圾箱，或确认该邮箱尚未注册过）。",
+		Message:   msg,
 		Dashboard: a.GetDashboard(),
 	}, nil
 }
 
-// RegisterAccount 在桌面端注册新账号，成功后自动登录、刷新余额并按云端推荐建好分组密钥。
+// RegisterAccount 在桌面端注册新账号（无验证码模式）。
 func (a *App) RegisterAccount(username, password, email, verificationCode, affCode string) (*AutoProvisionResult, error) {
+	return a.RegisterAccountWithCaptcha(username, password, email, verificationCode, affCode, api6606.CaptchaPayload{})
+}
+
+// RegisterAccountWithCaptcha 在桌面端注册新账号（原生支持极验 4.0 校验；未开启极验时自动登录并建密，开启极验时引导点一次验证登录）。
+func (a *App) RegisterAccountWithCaptcha(username, password, email, verificationCode, affCode string, captcha api6606.CaptchaPayload) (*AutoProvisionResult, error) {
 	if a.edition == config.EditionAgent && !config.GetActiveProfile().AgentConfigured {
 		return nil, errors.New("请先在程序同目录的 site.json 中填写站点域名")
 	}
 	ctx := a.bgCtx()
 	st := a.ensureSiteStatus(ctx)
+	geetestOn := false
 	if st != nil {
 		if !st.RegisterEnabled || !st.PasswordRegisterEnabled {
 			return nil, errors.New("当前站点暂未开放账号密码注册，请前往官网查看")
 		}
 		if st.TurnstileCheck {
 			return nil, errors.New("当前站点开启了 Cloudflare 人机验证，请点击「去网页免费注册」完成人机校验注册，再点「浏览器一键授权登录」")
+		}
+		geetestOn = st.GeetestCheck
+		if geetestOn && !captcha.HasGeetest() {
+			return nil, errors.New("请先完成下方的「极验安全验证」，再点击立即注册")
 		}
 		if st.EmailVerification && (strings.TrimSpace(email) == "" || strings.TrimSpace(verificationCode) == "") {
 			return nil, errors.New("请先填写邮箱并输入收到的邮箱验证码")
@@ -1361,17 +1403,27 @@ func (a *App) RegisterAccount(username, password, email, verificationCode, affCo
 		}
 	}
 
-	if err := a.client.Register(ctx, api6606.RegisterRequest{
+	if err := a.client.RegisterWithCaptcha(ctx, api6606.RegisterRequest{
 		Username:         username,
 		Password:         password,
 		Email:            email,
 		VerificationCode: verificationCode,
 		AffCode:          affCode,
-	}); err != nil {
+	}, &captcha); err != nil {
 		return nil, err
 	}
 
-	// 注册成功后自动登录并自动建好推荐分组密钥，做到真正零门槛上手
+	// 若站点开启了极验（单次票据用完即失效），注册成功后引导用户在登录栏点一次极验即可登录并自动配齐密钥
+	if geetestOn {
+		return &AutoProvisionResult{
+			Success:         true,
+			NeedManualLogin: true,
+			Message:         fmt.Sprintf("账号 %s 注册成功！已为你自动填好用户名和密码，完成下方「极验安全验证」后点登录即可自动建好所有分组密钥。", strings.TrimSpace(username)),
+			Dashboard:       a.GetDashboard(),
+		}, nil
+	}
+
+	// 未开极验时注册成功后直接自动登录并自动建好推荐分组密钥，做到真正零门槛上手
 	loginRes, err := a.Login6606(username, password)
 	if err != nil {
 		return &AutoProvisionResult{

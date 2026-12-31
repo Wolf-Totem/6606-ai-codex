@@ -312,3 +312,63 @@ func TestRegisterEmailCodeAndTopUpFlows(t *testing.T) {
 		t.Fatalf("RedeemTopUpCode mismatch: added=%d err=%v", added, err)
 	}
 }
+
+func TestGeetestStatusParsingAndQueryForwarding(t *testing.T) {
+	seenPaths := map[string]map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		seenPaths[r.URL.Path] = map[string]string{
+			"lot_number":     r.URL.Query().Get("lot_number"),
+			"captcha_output": r.URL.Query().Get("captcha_output"),
+			"pass_token":     r.URL.Query().Get("pass_token"),
+			"gen_time":       r.URL.Query().Get("gen_time"),
+		}
+		switch r.URL.Path {
+		case "/api/status":
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"system_name":"6606.ai","geetest_check":true,"geetest_captcha_id":"bed1fc7fde07c20fb23f88dbbc7ee6ab","turnstile_check":false}}`))
+		case "/api/user/login":
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"id":9,"username":"hyc","role":1}}`))
+		case "/api/verification":
+			_, _ = w.Write([]byte(`{"success":true,"message":""}`))
+		case "/api/user/register":
+			_, _ = w.Write([]byte(`{"success":true,"message":""}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := FetchSiteStatus(context.Background(), srv.URL)
+	if err != nil || !st.GeetestCheck || st.GeetestCaptchaID != "bed1fc7fde07c20fb23f88dbbc7ee6ab" || st.TurnstileCheck {
+		t.Fatalf("FetchSiteStatus geetest fields mismatch: st=%+v err=%v", st, err)
+	}
+
+	captcha := &CaptchaPayload{
+		LotNumber:     "lot123",
+		CaptchaOutput: "out456",
+		PassToken:     "tok789",
+		GenTime:       "1798706800",
+	}
+	c := NewClientForSite(srv.URL)
+	if _, err := c.LoginWithCaptcha(context.Background(), "hyc", "Passw0rd123", captcha); err != nil {
+		t.Fatalf("LoginWithCaptcha failed: %v", err)
+	}
+	if err := c.SendRegisterEmailCodeWithCaptcha(context.Background(), "hyc@example.com", captcha); err != nil {
+		t.Fatalf("SendRegisterEmailCodeWithCaptcha failed: %v", err)
+	}
+	if err := c.RegisterWithCaptcha(context.Background(), RegisterRequest{
+		Username:         "hyc2026",
+		Password:         "Passw0rd123",
+		Email:            "hyc@example.com",
+		VerificationCode: "654321",
+	}, captcha); err != nil {
+		t.Fatalf("RegisterWithCaptcha failed: %v", err)
+	}
+
+	for _, p := range []string{"/api/user/login", "/api/verification", "/api/user/register"} {
+		q := seenPaths[p]
+		if q["lot_number"] != "lot123" || q["captcha_output"] != "out456" || q["pass_token"] != "tok789" || q["gen_time"] != "1798706800" {
+			t.Fatalf("endpoint %s missing forwarded geetest query params: %+v", p, q)
+		}
+	}
+}

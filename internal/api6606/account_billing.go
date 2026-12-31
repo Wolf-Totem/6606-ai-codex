@@ -158,8 +158,13 @@ func BuildAccountBalance(user *UserInfo, st *SiteStatusInfo) *AccountBalance {
 	}
 }
 
-// SendRegisterEmailCode 向目标邮箱发送注册验证码（对应站点 GET /api/verification）。
+// SendRegisterEmailCode 向目标邮箱发送注册验证码（无验证码模式）。
 func (c *Client) SendRegisterEmailCode(ctx context.Context, email string) error {
+	return c.SendRegisterEmailCodeWithCaptcha(ctx, email, nil)
+}
+
+// SendRegisterEmailCodeWithCaptcha 向目标邮箱发送注册验证码（支持携带极验/Turnstile 人机校验票据）。
+func (c *Client) SendRegisterEmailCodeWithCaptcha(ctx context.Context, email string, captcha *CaptchaPayload) error {
 	email = strings.TrimSpace(email)
 	if email == "" || !strings.Contains(email, "@") {
 		return errors.New("请填写正确的邮箱地址")
@@ -167,6 +172,7 @@ func (c *Client) SendRegisterEmailCode(ctx context.Context, email string) error 
 	q := url.Values{}
 	q.Set("email", email)
 	q.Set("purpose", "register")
+	captcha.AppendToQuery(q)
 	data, status, err := c.doJSON(ctx, http.MethodGet, c.SiteURL+"/api/verification?"+q.Encode(), nil, nil)
 	if err != nil {
 		return fmt.Errorf("发送邮箱验证码请求失败: %w", err)
@@ -190,8 +196,13 @@ func (c *Client) SendRegisterEmailCode(ctx context.Context, email string) error 
 	return nil
 }
 
-// Register 注册新账号（对应站点 POST /api/user/register）。
+// Register 注册新账号（无验证码模式）。
 func (c *Client) Register(ctx context.Context, req RegisterRequest) error {
+	return c.RegisterWithCaptcha(ctx, req, nil)
+}
+
+// RegisterWithCaptcha 注册新账号（支持携带极验/Turnstile 人机校验票据）。
+func (c *Client) RegisterWithCaptcha(ctx context.Context, req RegisterRequest, captcha *CaptchaPayload) error {
 	req.Username = strings.TrimSpace(req.Username)
 	req.Email = strings.TrimSpace(req.Email)
 	req.VerificationCode = strings.TrimSpace(req.VerificationCode)
@@ -202,7 +213,8 @@ func (c *Client) Register(ctx context.Context, req RegisterRequest) error {
 	if len(req.Password) < 8 || len(req.Password) > 20 {
 		return errors.New("密码长度需在 8～20 位之间")
 	}
-	data, status, err := c.doJSON(ctx, http.MethodPost, c.SiteURL+"/api/user/register", req, nil)
+	endpoint := appendCaptchaQueryToURL(c.SiteURL+"/api/user/register", captcha)
+	data, status, err := c.doJSON(ctx, http.MethodPost, endpoint, req, nil)
 	if err != nil {
 		return fmt.Errorf("连接注册接口失败: %w", err)
 	}

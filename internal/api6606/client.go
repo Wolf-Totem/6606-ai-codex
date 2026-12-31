@@ -47,6 +47,8 @@ type SiteStatusInfo struct {
 	IsAgentSite                bool                    `json:"is_agent_site"`
 	TurnstileCheck             bool                    `json:"turnstile_check"`
 	TurnstileSiteKey           string                  `json:"turnstile_site_key"`
+	GeetestCheck               bool                    `json:"geetest_check"`
+	GeetestCaptchaID           string                  `json:"geetest_captcha_id"`
 	RegisterEnabled            bool                    `json:"register_enabled"`
 	PasswordRegisterEnabled    bool                    `json:"password_register_enabled"`
 	EmailVerification          bool                    `json:"email_verification"`
@@ -174,6 +176,8 @@ func FetchSiteStatus(ctx context.Context, siteURL string) (*SiteStatusInfo, erro
 			IsAgentSite                bool    `json:"is_agent_site"`
 			TurnstileCheck             bool    `json:"turnstile_check"`
 			TurnstileSiteKey           string  `json:"turnstile_site_key"`
+			GeetestCheck               bool    `json:"geetest_check"`
+			GeetestCaptchaID           string  `json:"geetest_captcha_id"`
 			RegisterEnabled            bool    `json:"register_enabled"`
 			PasswordRegisterEnabled    bool    `json:"password_register_enabled"`
 			EmailVerification          bool    `json:"email_verification"`
@@ -210,6 +214,8 @@ func FetchSiteStatus(ctx context.Context, siteURL string) (*SiteStatusInfo, erro
 		IsAgentSite:                parsed.Data.IsAgentSite,
 		TurnstileCheck:             parsed.Data.TurnstileCheck,
 		TurnstileSiteKey:           strings.TrimSpace(parsed.Data.TurnstileSiteKey),
+		GeetestCheck:               parsed.Data.GeetestCheck,
+		GeetestCaptchaID:           strings.TrimSpace(parsed.Data.GeetestCaptchaID),
 		RegisterEnabled:            parsed.Data.RegisterEnabled,
 		PasswordRegisterEnabled:    parsed.Data.PasswordRegisterEnabled,
 		EmailVerification:          parsed.Data.EmailVerification,
@@ -302,19 +308,75 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, reqBody any
 	return data, resp.StatusCode, nil
 }
 
-// Login 使用 6606 账号密码登录。
+// CaptchaPayload 承载由用户在界面中亲手完成人机验证后获得的极验 4.0（GeeTest）或 Turnstile 一次性票据。
+type CaptchaPayload struct {
+	LotNumber     string `json:"lot_number,omitempty"`
+	CaptchaOutput string `json:"captcha_output,omitempty"`
+	PassToken     string `json:"pass_token,omitempty"`
+	GenTime       string `json:"gen_time,omitempty"`
+	Turnstile     string `json:"turnstile,omitempty"`
+}
+
+func (p *CaptchaPayload) HasGeetest() bool {
+	if p == nil {
+		return false
+	}
+	return strings.TrimSpace(p.LotNumber) != "" &&
+		strings.TrimSpace(p.CaptchaOutput) != "" &&
+		strings.TrimSpace(p.PassToken) != "" &&
+		strings.TrimSpace(p.GenTime) != ""
+}
+
+func (p *CaptchaPayload) AppendToQuery(q url.Values) {
+	if p == nil || q == nil {
+		return
+	}
+	if p.HasGeetest() {
+		q.Set("lot_number", strings.TrimSpace(p.LotNumber))
+		q.Set("captcha_output", strings.TrimSpace(p.CaptchaOutput))
+		q.Set("pass_token", strings.TrimSpace(p.PassToken))
+		q.Set("gen_time", strings.TrimSpace(p.GenTime))
+	}
+	if ts := strings.TrimSpace(p.Turnstile); ts != "" {
+		q.Set("turnstile", ts)
+	}
+}
+
+func appendCaptchaQueryToURL(rawURL string, captcha *CaptchaPayload) string {
+	if captcha == nil {
+		return rawURL
+	}
+	q := url.Values{}
+	captcha.AppendToQuery(q)
+	if len(q) == 0 {
+		return rawURL
+	}
+	sep := "?"
+	if strings.Contains(rawURL, "?") {
+		sep = "&"
+	}
+	return rawURL + sep + q.Encode()
+}
+
+// Login 使用账号密码登录（无验证码模式）。
 func (c *Client) Login(ctx context.Context, username, password string) (*LoginResult, error) {
+	return c.LoginWithCaptcha(ctx, username, password, nil)
+}
+
+// LoginWithCaptcha 使用账号密码并携带用户亲手完成的极验/Turnstile 人机验证票据完成登录。
+func (c *Client) LoginWithCaptcha(ctx context.Context, username, password string, captcha *CaptchaPayload) (*LoginResult, error) {
 	u := strings.TrimSpace(username)
 	if u == "" || password == "" {
-		return nil, errors.New("请输入 6606 账号和密码")
+		return nil, errors.New("请输入账号和密码")
 	}
 	payload := map[string]string{
 		"username": u,
 		"password": password,
 	}
-	data, status, err := c.doJSON(ctx, http.MethodPost, c.SiteURL+"/api/user/login", payload, nil)
+	endpoint := appendCaptchaQueryToURL(c.SiteURL+"/api/user/login", captcha)
+	data, status, err := c.doJSON(ctx, http.MethodPost, endpoint, payload, nil)
 	if err != nil {
-		return nil, fmt.Errorf("连接 6606 登录接口失败: %w", err)
+		return nil, fmt.Errorf("连接登录接口失败: %w", err)
 	}
 	if status >= 500 {
 		return nil, fmt.Errorf("6606 服务器暂时繁忙（HTTP %d）", status)

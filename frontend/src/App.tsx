@@ -37,6 +37,7 @@ import {
 import {
   Announcement,
   api,
+  CaptchaPayload,
   CloudClientDefaults,
   CodexManifest,
   CodexUpdateCheck,
@@ -51,6 +52,7 @@ import {
 } from "./api";
 import TourOverlay, { TourStep } from "./TourOverlay";
 import TopUpModal from "./TopUpModal";
+import GeetestWidget from "./GeetestWidget";
 
 type TabKey = "home" | "guide" | "keys" | "media" | "settings";
 type RoleKey = "chat" | "image" | "video";
@@ -192,8 +194,12 @@ export default function App() {
   const [groups, setGroups] = useState<GroupItem[]>([]);
   const [mediaSaved, setMediaSaved] = useState(false);
 
-  // 注册新账号与在线充值弹窗状态
+  // 注册新账号、极验 4.0 人机验证与在线充值弹窗状态
   const [topUpModalOpen, setTopUpModalOpen] = useState(false);
+  const [loginCaptcha, setLoginCaptcha] = useState<CaptchaPayload | null>(null);
+  const [loginCaptchaReset, setLoginCaptchaReset] = useState(0);
+  const [regCaptcha, setRegCaptcha] = useState<CaptchaPayload | null>(null);
+  const [regCaptchaReset, setRegCaptchaReset] = useState(0);
   const [regUsername, setRegUsername] = useState("");
   const [regPassword, setRegPassword] = useState("");
   const [regPassword2, setRegPassword2] = useState("");
@@ -312,7 +318,7 @@ export default function App() {
     setLogoBroken(false);
     if (d.config.username && !username) setUsername(d.config.username);
     if (d.config.user_id && !accessUserID) setAccessUserID(String(d.config.user_id));
-    if (d.site.turnstile_check && !loginMethodPicked) {
+    if (d.site.turnstile_check && !d.site.geetest_check && !loginMethodPicked) {
       setLoginMethod("token");
     }
     if (d.codex.offline_package_path && !offlinePath) setOfflinePath(d.codex.offline_package_path);
@@ -712,8 +718,16 @@ export default function App() {
 
   const handleLogin = () =>
     run("正在登录账号...", async () => {
+      const needGeetest = !!(dash?.site.geetest_check && dash?.site.geetest_captcha_id);
+      if (needGeetest && !loginCaptcha) {
+        throw new Error("请先点击下方的「极验安全验证」框完成滑块/点击验证，再点登录");
+      }
       try {
-        const res = await api.login6606(username, password);
+        const res = await api.login6606WithCaptcha(username, password, loginCaptcha || {});
+        if (needGeetest) {
+          setLoginCaptcha(null);
+          setLoginCaptchaReset((v) => v + 1);
+        }
         if (res.need_2fa) {
           setNeed2FA(true);
           notify("warn", "账号已开启两步验证，请输入 6 位动态验证码完成登录。");
@@ -723,12 +737,21 @@ export default function App() {
         setPassword("");
         await finishPostLoginAutoSync(res.user, "登录成功！");
       } catch (e: any) {
+        if (needGeetest) {
+          setLoginCaptcha(null);
+          setLoginCaptchaReset((v) => v + 1);
+        }
         const msg = String(e?.message || e);
-        if (/turnstile|人机|验证/i.test(msg)) {
+        if (/极验|geetest/i.test(msg)) {
+          throw new Error(
+            `${msg}（已为你自动重置验证框，请重新点一下下方极验安全验证后再点登录）`
+          );
+        }
+        if (/turnstile/i.test(msg)) {
           setLoginMethod("token");
           setLoginMethodPicked(true);
           throw new Error(
-            "该站点开启了 Cloudflare 人机验证，无法直接用账号密码登录。已自动为你切到「系统访问令牌」免验证登录（也可点上方「浏览器一键授权」），一次填入自动加密记住！"
+            "该站点开启了 Cloudflare Turnstile 验证（受浏览器域名限制无法在桌面端直接展示）。已为你切到「系统访问令牌」免验证登录（也可点上方「浏览器一键授权」），一次保存永久自动登录！"
           );
         }
         throw e;
@@ -792,14 +815,25 @@ export default function App() {
       if (!regEmail.trim() || !regEmail.includes("@")) {
         throw new Error("请先填写正确的邮箱地址");
       }
-      const res = await api.sendRegisterEmailCode(regEmail.trim());
-      applyDashboard(res.dashboard);
-      setRegCodeCooldown(60);
-      notify("ok", res.message);
+      const needGeetest = !!(dash?.site.geetest_check && dash?.site.geetest_captcha_id);
+      if (needGeetest && !regCaptcha) {
+        throw new Error("请先点击下方「极验安全验证」框完成验证，再点击发送邮箱验证码");
+      }
+      try {
+        const res = await api.sendRegisterEmailCodeWithCaptcha(regEmail.trim(), regCaptcha || {});
+        applyDashboard(res.dashboard);
+        setRegCodeCooldown(60);
+        notify("ok", res.message);
+      } finally {
+        if (needGeetest) {
+          setRegCaptcha(null);
+          setRegCaptchaReset((v) => v + 1);
+        }
+      }
     });
 
   const handleRegisterAccount = () =>
-    run("正在注册新账号并自动登录配置分组密钥...", async () => {
+    run("正在注册新账号...", async () => {
       const u = regUsername.trim();
       if (u.length < 3 || u.length > 20) {
         throw new Error("用户名长度需在 3～20 位之间（建议字母和数字）");
@@ -810,24 +844,42 @@ export default function App() {
       if (regPassword !== regPassword2) {
         throw new Error("两次输入的登录密码不一致，请核对");
       }
-      const res = await api.registerAccount(
-        u,
-        regPassword,
-        regEmail.trim(),
-        regCode.trim(),
-        regAffCode.trim()
-      );
-      applyDashboard(res.dashboard);
-      if (res.groups && res.groups.length > 0) {
-        applyGroupsAndAutoPick(res.groups, res.dashboard.config, res.dashboard.cloud_defaults);
+      const needGeetest = !!(dash?.site.geetest_check && dash?.site.geetest_captcha_id);
+      if (needGeetest && !regCaptcha) {
+        throw new Error("请先点击下方「极验安全验证」框完成验证，再点击立即注册");
       }
-      setRegPassword("");
-      setRegPassword2("");
-      setRegCode("");
-      setLoginMethod("password");
-      notify("ok", res.message, !!res.need_restart_codex);
-      if (res.need_restart_codex) {
-        maybePromptRestart(res);
+      try {
+        const res = await api.registerAccountWithCaptcha(
+          u,
+          regPassword,
+          regEmail.trim(),
+          regCode.trim(),
+          regAffCode.trim(),
+          regCaptcha || {}
+        );
+        applyDashboard(res.dashboard);
+        if (res.groups && res.groups.length > 0) {
+          applyGroupsAndAutoPick(res.groups, res.dashboard.config, res.dashboard.cloud_defaults);
+        }
+        if (res.need_manual_login) {
+          setUsername(u);
+          setPassword(regPassword);
+          setLoginCaptcha(null);
+          setLoginCaptchaReset((v) => v + 1);
+        }
+        setRegPassword("");
+        setRegPassword2("");
+        setRegCode("");
+        setLoginMethod("password");
+        notify("ok", res.message, !!res.need_restart_codex);
+        if (res.need_restart_codex) {
+          maybePromptRestart(res);
+        }
+      } finally {
+        if (needGeetest) {
+          setRegCaptcha(null);
+          setRegCaptchaReset((v) => v + 1);
+        }
       }
     });
 
@@ -2411,7 +2463,12 @@ export default function App() {
                     setLoginMethodPicked(true);
                   }}
                 >
-                  账号密码登录{site.turnstile_check ? "（需站点关闭人机验证）" : ""}
+                  账号密码登录
+                  {site.geetest_check
+                    ? "（原生支持极验）"
+                    : site.turnstile_check
+                    ? "（需站点关闭 Turnstile）"
+                    : ""}
                 </button>
                 <button
                   className={`seg-tab ${loginMethod === "register" ? "active" : ""}`}
@@ -2581,9 +2638,28 @@ export default function App() {
                         </div>
                       )}
 
+                      {site.geetest_check && site.geetest_captcha_id && (
+                        <div className="field" style={{ marginBottom: 12 }}>
+                          <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <span>极验安全验证（发邮箱验证码与提交注册各需点一次，发码后会自动重置）</span>
+                            {regCaptcha && <span className="badge ok">已通过</span>}
+                          </label>
+                          <div style={{ maxWidth: 420 }}>
+                            <GeetestWidget
+                              captchaId={site.geetest_captcha_id}
+                              resetSignal={regCaptchaReset}
+                              onVerify={(p) => setRegCaptcha(p)}
+                              onExpire={() => setRegCaptcha(null)}
+                            />
+                          </div>
+                        </div>
+                      )}
+
                       <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
                         <span style={{ fontSize: 12, color: "#64748b" }}>
-                          注册成功后会自动为你登录并按云端推荐建好全部常用分组密钥！
+                          {site.geetest_check
+                            ? "注册成功后会自动为你填好登录表单，再点一次极验登录即自动建好分组密钥！"
+                            : "注册成功后会自动为你登录并按云端推荐建好全部常用分组密钥！"}
                         </span>
                         <div className="row" style={{ gap: 8 }}>
                           {site.site_url && (
@@ -2601,7 +2677,7 @@ export default function App() {
                             disabled={!!busy}
                             onClick={handleRegisterAccount}
                           >
-                            <UserPlus size={15} /> 立即注册并自动登录
+                            <UserPlus size={15} /> {site.geetest_check ? "立即注册账号" : "立即注册并自动登录"}
                           </button>
                         </div>
                       </div>
@@ -2609,25 +2685,44 @@ export default function App() {
                   )}
                 </div>
               ) : (
-                <div className="row">
-                  <input
-                    className="input"
-                    style={{ maxWidth: 230 }}
-                    placeholder={`${brand} 用户名或邮箱`}
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                  />
-                  <input
-                    type="password"
-                    className="input"
-                    style={{ maxWidth: 230 }}
-                    placeholder={dash.logged_in && dash.has_saved_account ? "已加密记住凭据（可直接切换分组）" : "登录密码"}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                  />
-                  <button className="btn btn-primary" disabled={!!busy} onClick={handleLogin}>
-                    {dash.logged_in ? "重新登录" : "登录并拉取分组"}
-                  </button>
+                <div>
+                  <div className="row">
+                    <input
+                      className="input"
+                      style={{ maxWidth: 230 }}
+                      placeholder={`${brand} 用户名或邮箱`}
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                    />
+                    <input
+                      type="password"
+                      className="input"
+                      style={{ maxWidth: 230 }}
+                      placeholder={dash.logged_in && dash.has_saved_account ? "已加密记住凭据（可直接切换分组）" : "登录密码"}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !busy) handleLogin();
+                      }}
+                    />
+                    <button className="btn btn-primary" disabled={!!busy} onClick={handleLogin}>
+                      {dash.logged_in ? "重新登录" : "登录并拉取分组"}
+                    </button>
+                  </div>
+                  {site.geetest_check && site.geetest_captcha_id && (
+                    <div style={{ marginTop: 10, maxWidth: 420 }}>
+                      <div style={{ fontSize: 12, color: "#475569", marginBottom: 6, display: "flex", alignItems: "center", gap: 8 }}>
+                        <span>🛡 当前站点已开启极验安全验证，请先点击下方验证框完成验证：</span>
+                        {loginCaptcha && <span className="badge ok">验证通过</span>}
+                      </div>
+                      <GeetestWidget
+                        captchaId={site.geetest_captcha_id}
+                        resetSignal={loginCaptchaReset}
+                        onVerify={(p) => setLoginCaptcha(p)}
+                        onExpire={() => setLoginCaptcha(null)}
+                      />
+                    </div>
+                  )}
                 </div>
               )}
 

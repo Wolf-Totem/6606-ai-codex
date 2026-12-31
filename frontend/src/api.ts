@@ -16,6 +16,8 @@ export interface SiteView {
   site_url: string;
   docs_url: string;
   turnstile_check: boolean;
+  geetest_check: boolean;
+  geetest_captcha_id: string;
   browser_auth_ready: boolean;
   register_enabled: boolean;
   password_register_enabled: boolean;
@@ -24,6 +26,14 @@ export interface SiteView {
   currency_symbol: string;
   quota_display_type: string;
   routes: APIRouteOption[];
+}
+
+export interface CaptchaPayload {
+  lot_number?: string;
+  captcha_output?: string;
+  pass_token?: string;
+  gen_time?: string;
+  turnstile?: string;
 }
 
 export interface AccountBalance {
@@ -331,6 +341,7 @@ export interface AutoProvisionResult {
   skipped?: string[];
   warnings?: string[];
   used_cloud_config: boolean;
+  need_manual_login?: boolean;
   message: string;
   need_restart_codex?: boolean;
   restart_reason?: string;
@@ -373,6 +384,11 @@ declare global {
           ConfigureAgentDomain(domain: string): Promise<ActionResult>;
           ReloadAgentSite(): Promise<ActionResult>;
           Login6606(username: string, password: string): Promise<LoginResult>;
+          Login6606WithCaptcha(
+            username: string,
+            password: string,
+            captcha: CaptchaPayload
+          ): Promise<LoginResult>;
           Verify2FA6606(code: string): Promise<LoginResult>;
           LoginWithAccessToken(userID: number, accessToken: string): Promise<LoginResult>;
           StartBrowserAuth(): Promise<ActionResult>;
@@ -382,12 +398,24 @@ declare global {
           FetchGroups6606(): Promise<GroupItem[]>;
           RefreshAccountBalance(): Promise<ActionResult>;
           SendRegisterEmailCode(email: string): Promise<ActionResult>;
+          SendRegisterEmailCodeWithCaptcha(
+            email: string,
+            captcha: CaptchaPayload
+          ): Promise<ActionResult>;
           RegisterAccount(
             username: string,
             password: string,
             email: string,
             verificationCode: string,
             affCode: string
+          ): Promise<AutoProvisionResult>;
+          RegisterAccountWithCaptcha(
+            username: string,
+            password: string,
+            email: string,
+            verificationCode: string,
+            affCode: string,
+            captcha: CaptchaPayload
           ): Promise<AutoProvisionResult>;
           GetTopUpInfo(): Promise<TopUpInfo>;
           PreviewHuifuAmount(amount: number): Promise<string>;
@@ -462,6 +490,8 @@ export const api = {
   configureAgentDomain: (domain: string) => backend().ConfigureAgentDomain(domain),
   reloadAgentSite: () => backend().ReloadAgentSite(),
   login6606: (u: string, p: string) => backend().Login6606(u, p),
+  login6606WithCaptcha: (u: string, p: string, captcha: CaptchaPayload) =>
+    backend().Login6606WithCaptcha(u, p, captcha),
   verify2FA6606: (code: string) => backend().Verify2FA6606(code),
   loginWithAccessToken: (userID: number, accessToken: string) =>
     backend().LoginWithAccessToken(userID, accessToken),
@@ -472,6 +502,8 @@ export const api = {
   fetchGroups6606: () => backend().FetchGroups6606(),
   refreshAccountBalance: () => backend().RefreshAccountBalance(),
   sendRegisterEmailCode: (email: string) => backend().SendRegisterEmailCode(email),
+  sendRegisterEmailCodeWithCaptcha: (email: string, captcha: CaptchaPayload) =>
+    backend().SendRegisterEmailCodeWithCaptcha(email, captcha),
   registerAccount: (
     username: string,
     password: string,
@@ -479,6 +511,14 @@ export const api = {
     verificationCode: string,
     affCode: string
   ) => backend().RegisterAccount(username, password, email, verificationCode, affCode),
+  registerAccountWithCaptcha: (
+    username: string,
+    password: string,
+    email: string,
+    verificationCode: string,
+    affCode: string,
+    captcha: CaptchaPayload
+  ) => backend().RegisterAccountWithCaptcha(username, password, email, verificationCode, affCode, captcha),
   getTopUpInfo: () => backend().GetTopUpInfo(),
   previewHuifuAmount: (amount: number) => backend().PreviewHuifuAmount(amount),
   createHuifuAlipayOrder: (amount: number) => backend().CreateHuifuAlipayOrder(amount),
