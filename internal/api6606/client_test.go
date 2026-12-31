@@ -2,9 +2,15 @@ package api6606
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/6606ai/6606codex/internal/config"
 )
 
 func TestFetchCloudClientConfig(t *testing.T) {
@@ -114,5 +120,195 @@ func TestIsSpecialtyTextGroup(t *testing.T) {
 	}
 	if IsSpecialtyTextGroup("0.4X编程分组", "GPT与Codex代码对话") {
 		t.Fatal("did not expect 0.4X编程分组 to be classified as specialty group")
+	}
+}
+
+func TestListModelsCachesAndHandles429(t *testing.T) {
+	origProf := config.GetActiveProfile()
+	t.Cleanup(func() {
+		config.SetActiveProfile(origProf)
+		ResetModelsCacheForTest()
+	})
+	ResetModelsCacheForTest()
+
+	var hits int32
+	var force429 atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		atomic.AddInt32(&hits, 1)
+		if force429.Load() {
+			w.Header().Set("Retry-After", "245")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"查询过于频繁，请 245 秒后重试","retry_after_seconds":245}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-5.4"}]}`))
+	}))
+	defer srv.Close()
+
+	prof := origProf
+	prof.Edition = config.EditionAgent
+	prof.SiteURL = srv.URL
+	prof.Routes = []config.APIRouteOption{{ID: "test", Name: "test", URL: srv.URL}}
+	config.SetActiveProfile(prof)
+
+	// 1. 首次拉取命中真实接口；第二次连续拉取必须命中 5 分钟缓存，避免触发服务端 429
+	m1, fromCache1, _, err := ListModelsWithCacheInfo(context.Background(), srv.URL, "sk-test-cache-key-001")
+	if err != nil {
+		t.Fatalf("first ListModels failed: %v", err)
+	}
+	if fromCache1 || len(m1) != 2 {
+		t.Fatalf("unexpected first result: models=%v fromCache=%v", m1, fromCache1)
+	}
+	m2, fromCache2, waitSec2, err := ListModelsWithCacheInfo(context.Background(), srv.URL, "sk-test-cache-key-001")
+	if err != nil {
+		t.Fatalf("second ListModels failed: %v", err)
+	}
+	if !fromCache2 || len(m2) != 2 || waitSec2 <= 0 {
+		t.Fatalf("expected cached hit on 2nd call, got models=%v fromCache=%v waitSec=%d", m2, fromCache2, waitSec2)
+	}
+	if gotHits := atomic.LoadInt32(&hits); gotHits != 1 {
+		t.Fatalf("expected exactly 1 upstream hit due to cache, got %d", gotHits)
+	}
+
+	// 2. 新密钥若首次直接命中 429，应返回带精准冷却秒数与大白话说明的 *RateLimitError
+	force429.Store(true)
+	_, _, _, err = ListModelsWithCacheInfo(context.Background(), srv.URL, "sk-test-ratelimit-key-002")
+	var rlErr *RateLimitError
+	if !errors.As(err, &rlErr) {
+		t.Fatalf("expected *RateLimitError, got %T: %v", err, err)
+	}
+	if rlErr.RetryAfterSec != 245 {
+		t.Fatalf("expected RetryAfterSec=245, got %d", rlErr.RetryAfterSec)
+	}
+	if !strings.Contains(rlErr.Error(), "245 秒") || strings.Contains(rlErr.Error(), "HTTP 429") {
+		t.Fatalf("expected friendly Chinese cooldown message, got: %s", rlErr.Error())
+	}
+
+	// 3. 冷却期内再次请求不得继续骚扰服务端
+	hitsBefore := atomic.LoadInt32(&hits)
+	_, _, _, err2 := ListModelsWithCacheInfo(context.Background(), srv.URL, "sk-test-ratelimit-key-002")
+	if !errors.As(err2, &rlErr) {
+		t.Fatalf("expected cached *RateLimitError during cooldown, got %v", err2)
+	}
+	if atomic.LoadInt32(&hits) != hitsBefore {
+		t.Fatalf("expected 0 extra server hits during cooldown")
+	}
+}
+
+func TestFormatQuotaAndBuildAccountBalance(t *testing.T) {
+	cny := &SiteStatusInfo{
+		QuotaPerUnit:     500000,
+		QuotaDisplayType: "CNY",
+		USDExchangeRate:  1,
+	}
+	if txt, sym := FormatQuota(5000000, cny); txt != "¥10.00" || sym != "¥" {
+		t.Fatalf("CNY format mismatch: got (%q, %q)", txt, sym)
+	}
+	if txt, _ := FormatQuota(2000, cny); txt != "¥0.0040" {
+		t.Fatalf("small CNY format mismatch: got %q", txt)
+	}
+
+	usd := &SiteStatusInfo{
+		QuotaPerUnit:     500000,
+		QuotaDisplayType: "USD",
+	}
+	if txt, sym := FormatQuota(2500000, usd); txt != "$5.00" || sym != "$" {
+		t.Fatalf("USD format mismatch: got (%q, %q)", txt, sym)
+	}
+
+	bal := BuildAccountBalance(&UserInfo{
+		ID:           42,
+		Username:     "tester",
+		Quota:        12500000,
+		UsedQuota:    500000,
+		RequestCount: 18,
+		Group:        "default",
+	}, cny)
+	if bal == nil || bal.BalanceText != "¥25.00" || bal.UsedText != "¥1.00" || bal.RequestCount != 18 {
+		t.Fatalf("unexpected AccountBalance: %+v", bal)
+	}
+}
+
+func TestRegisterEmailCodeAndTopUpFlows(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/verification":
+			if r.URL.Query().Get("email") != "newuser@example.com" {
+				_, _ = w.Write([]byte(`{"success":false,"message":"邮箱无效"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"message":""}`))
+		case "/api/user/register":
+			var req RegisterRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Username != "demo2026" || req.VerificationCode != "123456" {
+				_, _ = w.Write([]byte(`{"success":false,"message":"验证码错误"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"message":""}`))
+		case "/api/user/topup/info":
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"enable_huifu_topup":true,"huifu_min_topup":1,"enable_redemption":true,"amount_options":[10,50,100],"discount":{"100":0.95},"topup_links":[{"name":"官方发卡","url":"https://card.example.com"}]}}`))
+		case "/api/user/huifu/amount":
+			_, _ = w.Write([]byte(`{"message":"success","data":"95.00"}`))
+		case "/api/user/huifu/pay":
+			_, _ = w.Write([]byte(`{"message":"success","data":{"qr_code":"https://qr.alipay.com/bax1234567890","pay_amount":"95.00","trade_no":"HF202612310001","req_date":"20261231"}}`))
+		case "/api/user/huifu/query":
+			_, _ = w.Write([]byte(`{"message":"success","data":{"trade_no":"HF202612310001","status":"success"}}`))
+		case "/api/user/huifu/close":
+			_, _ = w.Write([]byte(`{"message":"success","data":{"trade_no":"HF202612310001","status":"closed"}}`))
+		case "/api/user/topup":
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":5000000}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClientForSite(srv.URL)
+	if err := c.SendRegisterEmailCode(context.Background(), "newuser@example.com"); err != nil {
+		t.Fatalf("SendRegisterEmailCode failed: %v", err)
+	}
+	if err := c.Register(context.Background(), RegisterRequest{
+		Username:         "demo2026",
+		Password:         "Passw0rd123",
+		Email:            "newuser@example.com",
+		VerificationCode: "123456",
+	}); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+
+	c.User = &UserInfo{ID: 7, Username: "demo2026"}
+	info, err := c.GetTopUpInfo(context.Background())
+	if err != nil || !info.EnableHuifuTopup || !info.EnableRedemption || len(info.TopUpLinks) != 1 {
+		t.Fatalf("GetTopUpInfo failed: info=%+v err=%v", info, err)
+	}
+	pay, err := c.PreviewHuifuAmount(context.Background(), 100)
+	if err != nil || pay != "95.00" {
+		t.Fatalf("PreviewHuifuAmount mismatch: pay=%q err=%v", pay, err)
+	}
+	order, err := c.CreateHuifuAlipayOrder(context.Background(), 100)
+	if err != nil {
+		t.Fatalf("CreateHuifuAlipayOrder failed: %v", err)
+	}
+	if order.TradeNo != "HF202612310001" || !strings.HasPrefix(order.QRDataURL, "data:image/png;base64,") {
+		t.Fatalf("expected locally generated PNG QR code, got: %+v", order)
+	}
+	st, err := c.QueryHuifuOrder(context.Background(), order.TradeNo)
+	if err != nil || st.Status != "success" {
+		t.Fatalf("QueryHuifuOrder mismatch: st=%+v err=%v", st, err)
+	}
+	if err := c.CloseHuifuOrder(context.Background(), order.TradeNo); err != nil {
+		t.Fatalf("CloseHuifuOrder failed: %v", err)
+	}
+	added, err := c.RedeemTopUpCode(context.Background(), "REDEEM-KEY-123")
+	if err != nil || added != 5000000 {
+		t.Fatalf("RedeemTopUpCode mismatch: added=%d err=%v", added, err)
 	}
 }

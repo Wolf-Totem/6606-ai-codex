@@ -2,8 +2,12 @@ package catalog
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/6606ai/6606codex/internal/api6606"
+	"github.com/6606ai/6606codex/internal/config"
 	"github.com/6606ai/6606codex/internal/installer"
 )
 
@@ -47,5 +51,48 @@ func TestLoadOfficialBundledTemplatesIfCodexInstalled(t *testing.T) {
 	}
 	if _, ok := models[0]["slug"].(string); !ok {
 		t.Fatalf("expected bundled model to contain slug field")
+	}
+}
+
+func TestBuildCatalogFallsBackToSavedModelsOn429(t *testing.T) {
+	origProf := config.GetActiveProfile()
+	t.Cleanup(func() {
+		config.SetActiveProfile(origProf)
+		api6606.ResetModelsCacheForTest()
+	})
+	api6606.ResetModelsCacheForTest()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Retry-After", "210")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"message":"每 5 分钟仅允许查询 1 次","retry_after_seconds":210}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		}
+	}))
+	defer srv.Close()
+
+	prof := origProf
+	prof.Edition = config.EditionAgent
+	prof.SiteURL = srv.URL
+	prof.Routes = []config.APIRouteOption{{ID: "test", Name: "test", URL: srv.URL}}
+	config.SetActiveProfile(prof)
+
+	cfg := config.Default()
+	cfg.Route = "test"
+	cfg.ActiveAPIBaseURL = srv.URL
+	cfg.AllowedAPIBaseURLs = []string{srv.URL}
+	cfg.Chat.Models = []string{"gpt-6.3-astra", "gpt-5.4"}
+
+	res, err := BuildCatalog(context.Background(), cfg, "sk-cached-fallback-429", "")
+	if err != nil {
+		t.Fatalf("expected BuildCatalog to reuse saved models on 429, got error: %v", err)
+	}
+	if !res.ReusedCache || res.RateLimitWaitSec != 210 || len(res.ModelSlugs) != 2 {
+		t.Fatalf("unexpected fallback SyncResult: %+v", res)
 	}
 }

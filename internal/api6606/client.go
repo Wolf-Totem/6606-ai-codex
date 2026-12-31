@@ -3,6 +3,8 @@ package api6606
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/6606ai/6606codex/internal/config"
@@ -20,25 +23,41 @@ import (
 )
 
 type UserInfo struct {
-	ID          int    `json:"id"`
-	Username    string `json:"username"`
-	DisplayName string `json:"display_name"`
-	Role        int    `json:"role"`
-	Status      int    `json:"status"`
-	Group       string `json:"group"`
-	IsAgent     bool   `json:"is_agent"`
-	AgentSiteID int    `json:"agent_site_id"`
+	ID               int    `json:"id"`
+	Username         string `json:"username"`
+	DisplayName      string `json:"display_name"`
+	Email            string `json:"email"`
+	Role             int    `json:"role"`
+	Status           int    `json:"status"`
+	Group            string `json:"group"`
+	Quota            int64  `json:"quota"`
+	UsedQuota        int64  `json:"used_quota"`
+	RequestCount     int    `json:"request_count"`
+	AffCode          string `json:"aff_code"`
+	RechargeDisabled bool   `json:"recharge_disabled"`
+	IsAgent          bool   `json:"is_agent"`
+	AgentSiteID      int    `json:"agent_site_id"`
 }
 
 type SiteStatusInfo struct {
-	SystemName       string                  `json:"system_name"`
-	Logo             string                  `json:"logo"`
-	ServerAddress    string                  `json:"server_address"`
-	DocsLink         string                  `json:"docs_link"`
-	IsAgentSite      bool                    `json:"is_agent_site"`
-	TurnstileCheck   bool                    `json:"turnstile_check"`
-	TurnstileSiteKey string                  `json:"turnstile_site_key"`
-	Routes           []config.APIRouteOption `json:"routes"`
+	SystemName                 string                  `json:"system_name"`
+	Logo                       string                  `json:"logo"`
+	ServerAddress              string                  `json:"server_address"`
+	DocsLink                   string                  `json:"docs_link"`
+	IsAgentSite                bool                    `json:"is_agent_site"`
+	TurnstileCheck             bool                    `json:"turnstile_check"`
+	TurnstileSiteKey           string                  `json:"turnstile_site_key"`
+	RegisterEnabled            bool                    `json:"register_enabled"`
+	PasswordRegisterEnabled    bool                    `json:"password_register_enabled"`
+	EmailVerification          bool                    `json:"email_verification"`
+	InvitationCodeRequired     bool                    `json:"invitation_code_required"`
+	QuotaPerUnit               float64                 `json:"quota_per_unit"`
+	QuotaDisplayType           string                  `json:"quota_display_type"`
+	CustomCurrencySymbol       string                  `json:"custom_currency_symbol"`
+	CustomCurrencyExchangeRate float64                 `json:"custom_currency_exchange_rate"`
+	USDExchangeRate            float64                 `json:"usd_exchange_rate"`
+	UnitPrice                  float64                 `json:"price"`
+	Routes                     []config.APIRouteOption `json:"routes"`
 }
 
 type LoginResult struct {
@@ -148,14 +167,24 @@ func FetchSiteStatus(ctx context.Context, siteURL string) (*SiteStatusInfo, erro
 		Success bool   `json:"success"`
 		Message string `json:"message"`
 		Data    struct {
-			SystemName       string `json:"system_name"`
-			Logo             string `json:"logo"`
-			ServerAddress    string `json:"server_address"`
-			DocsLink         string `json:"docs_link"`
-			IsAgentSite      bool   `json:"is_agent_site"`
-			TurnstileCheck   bool   `json:"turnstile_check"`
-			TurnstileSiteKey string `json:"turnstile_site_key"`
-			APIInfo          []struct {
+			SystemName                 string  `json:"system_name"`
+			Logo                       string  `json:"logo"`
+			ServerAddress              string  `json:"server_address"`
+			DocsLink                   string  `json:"docs_link"`
+			IsAgentSite                bool    `json:"is_agent_site"`
+			TurnstileCheck             bool    `json:"turnstile_check"`
+			TurnstileSiteKey           string  `json:"turnstile_site_key"`
+			RegisterEnabled            bool    `json:"register_enabled"`
+			PasswordRegisterEnabled    bool    `json:"password_register_enabled"`
+			EmailVerification          bool    `json:"email_verification"`
+			InvitationCodeRequired     bool    `json:"invitation_code_required"`
+			QuotaPerUnit               float64 `json:"quota_per_unit"`
+			QuotaDisplayType           string  `json:"quota_display_type"`
+			CustomCurrencySymbol       string  `json:"custom_currency_symbol"`
+			CustomCurrencyExchangeRate float64 `json:"custom_currency_exchange_rate"`
+			USDExchangeRate            float64 `json:"usd_exchange_rate"`
+			UnitPrice                  float64 `json:"price"`
+			APIInfo                    []struct {
 				ID          int    `json:"id"`
 				Route       string `json:"route"`
 				URL         string `json:"url"`
@@ -174,13 +203,23 @@ func FetchSiteStatus(ctx context.Context, siteURL string) (*SiteStatusInfo, erro
 	}
 
 	info := &SiteStatusInfo{
-		SystemName:       strings.TrimSpace(parsed.Data.SystemName),
-		Logo:             strings.TrimSpace(parsed.Data.Logo),
-		ServerAddress:    strings.TrimRight(strings.TrimSpace(parsed.Data.ServerAddress), "/"),
-		DocsLink:         strings.TrimSpace(parsed.Data.DocsLink),
-		IsAgentSite:      parsed.Data.IsAgentSite,
-		TurnstileCheck:   parsed.Data.TurnstileCheck,
-		TurnstileSiteKey: strings.TrimSpace(parsed.Data.TurnstileSiteKey),
+		SystemName:                 strings.TrimSpace(parsed.Data.SystemName),
+		Logo:                       strings.TrimSpace(parsed.Data.Logo),
+		ServerAddress:              strings.TrimRight(strings.TrimSpace(parsed.Data.ServerAddress), "/"),
+		DocsLink:                   strings.TrimSpace(parsed.Data.DocsLink),
+		IsAgentSite:                parsed.Data.IsAgentSite,
+		TurnstileCheck:             parsed.Data.TurnstileCheck,
+		TurnstileSiteKey:           strings.TrimSpace(parsed.Data.TurnstileSiteKey),
+		RegisterEnabled:            parsed.Data.RegisterEnabled,
+		PasswordRegisterEnabled:    parsed.Data.PasswordRegisterEnabled,
+		EmailVerification:          parsed.Data.EmailVerification,
+		InvitationCodeRequired:     parsed.Data.InvitationCodeRequired,
+		QuotaPerUnit:               parsed.Data.QuotaPerUnit,
+		QuotaDisplayType:           strings.TrimSpace(parsed.Data.QuotaDisplayType),
+		CustomCurrencySymbol:       strings.TrimSpace(parsed.Data.CustomCurrencySymbol),
+		CustomCurrencyExchangeRate: parsed.Data.CustomCurrencyExchangeRate,
+		USDExchangeRate:            parsed.Data.USDExchangeRate,
+		UnitPrice:                  parsed.Data.UnitPrice,
 	}
 	// Logo 若为相对路径，自动补齐站点域名
 	if strings.HasPrefix(info.Logo, "/") {
@@ -917,20 +956,136 @@ func (c *Client) EnsureGroupToken(ctx context.Context, groupName, tokenName stri
 	return full, false, nil
 }
 
+// RateLimitError 表示命中了站点 /v1/models 防刷冷却（HTTP 429）。
+type RateLimitError struct {
+	Endpoint      string
+	RetryAfterSec int
+	ServerMessage string
+}
+
+func (e *RateLimitError) Error() string {
+	wait := e.RetryAfterSec
+	if wait <= 0 {
+		wait = 60
+	}
+	if wait >= 60 {
+		mins := (wait + 59) / 60
+		return fmt.Sprintf("查询模型列表（/v1/models）触发站点防刷冷却：同一密钥每 5 分钟限拉取 1 次，请在约 %d 分钟（%d 秒）后再试；你已同步的模型与正常聊天写代码完全不受影响。", mins, wait)
+	}
+	return fmt.Sprintf("查询模型列表（/v1/models）触发站点防刷冷却：请在 %d 秒后再试；你已同步的模型与正常聊天写代码完全不受影响。", wait)
+}
+
+type modelsCacheEntry struct {
+	models        []string
+	fetchedAt     time.Time
+	cooldownUntil time.Time
+}
+
+const modelsCacheTTL = 310 * time.Second
+
+var (
+	modelsCacheMu sync.Mutex
+	modelsCache   = make(map[string]*modelsCacheEntry)
+)
+
+// ResetModelsCacheForTest 清空内存模型列表缓存，仅用于单元测试。
+func ResetModelsCacheForTest() {
+	modelsCacheMu.Lock()
+	modelsCache = make(map[string]*modelsCacheEntry)
+	modelsCacheMu.Unlock()
+}
+
+func modelsCacheKey(baseURL, apiKey string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(apiKey)))
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(baseURL), "/")) + "|" + hex.EncodeToString(sum[:8])
+}
+
+func parseRateLimitResponse(body []byte, retryAfterHeader string) (retrySec int, serverMsg string) {
+	if h := strings.TrimSpace(retryAfterHeader); h != "" {
+		if v, err := strconv.Atoi(h); err == nil && v > 0 {
+			retrySec = v
+		}
+	}
+	var parsed struct {
+		Message           string `json:"message"`
+		RetryAfterSeconds int    `json:"retry_after_seconds"`
+		Error             struct {
+			Message           string `json:"message"`
+			RetryAfterSeconds int    `json:"retry_after_seconds"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &parsed) == nil {
+		if parsed.RetryAfterSeconds > 0 {
+			retrySec = parsed.RetryAfterSeconds
+		} else if parsed.Error.RetryAfterSeconds > 0 {
+			retrySec = parsed.Error.RetryAfterSeconds
+		}
+		if strings.TrimSpace(parsed.Message) != "" {
+			serverMsg = strings.TrimSpace(parsed.Message)
+		} else if strings.TrimSpace(parsed.Error.Message) != "" {
+			serverMsg = strings.TrimSpace(parsed.Error.Message)
+		}
+	}
+	if retrySec <= 0 {
+		retrySec = 300
+	}
+	return retrySec, serverMsg
+}
+
 // ListModels 使用某把分组密钥免费调用 /v1/models，既可核验是否是当前站点有效 Key，又能实时拿到该分组的全部可用模型。
+// 内置 5 分钟同密钥防重缓存，防止连续点击配置/启动/重启时触发服务端 429 防刷冷却。
 func ListModels(ctx context.Context, apiBaseURL, apiKey string) ([]string, error) {
+	models, _, _, err := ListModelsWithCacheInfo(ctx, apiBaseURL, apiKey)
+	return models, err
+}
+
+// ListModelsWithCacheInfo 返回模型列表、是否命中本地新鲜缓存以及距离下次可重新联网拉取的冷却秒数。
+func ListModelsWithCacheInfo(ctx context.Context, apiBaseURL, apiKey string) (models []string, fromCache bool, waitSec int, err error) {
 	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" {
-		return nil, errors.New("密钥不能为空")
+		return nil, false, 0, errors.New("密钥不能为空")
 	}
 	base := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
 	cfg, _ := config.Load()
 	if !cfg.IsAllowedAPIURL(base) {
-		return nil, errors.New("安全拦截：仅允许连接当前站点官方允许的接口地址")
+		return nil, false, 0, errors.New("安全拦截：仅允许连接当前站点官方允许的接口地址")
 	}
+
+	cacheKey := modelsCacheKey(base, apiKey)
+	now := time.Now()
+	modelsCacheMu.Lock()
+	if entry, ok := modelsCache[cacheKey]; ok {
+		if len(entry.models) > 0 && now.Before(entry.fetchedAt.Add(modelsCacheTTL)) {
+			rem := int(time.Until(entry.fetchedAt.Add(modelsCacheTTL)).Seconds())
+			if rem < 1 {
+				rem = 1
+			}
+			cp := append([]string(nil), entry.models...)
+			modelsCacheMu.Unlock()
+			return cp, true, rem, nil
+		}
+		if now.Before(entry.cooldownUntil) {
+			rem := int(time.Until(entry.cooldownUntil).Seconds())
+			if rem < 1 {
+				rem = 1
+			}
+			if len(entry.models) > 0 {
+				cp := append([]string(nil), entry.models...)
+				modelsCacheMu.Unlock()
+				return cp, true, rem, nil
+			}
+			modelsCacheMu.Unlock()
+			return nil, false, rem, &RateLimitError{
+				Endpoint:      base + "/v1/models",
+				RetryAfterSec: rem,
+			}
+		}
+	}
+	modelsCacheMu.Unlock()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/models", nil)
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("User-Agent", "CodexManager/1.0")
@@ -939,18 +1094,40 @@ func ListModels(ctx context.Context, apiBaseURL, apiKey string) ([]string, error
 	hc := &http.Client{Timeout: 20 * time.Second}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("连接接口失败，请检查网络或切换备选线路: %w", err)
+		return nil, false, 0, fmt.Errorf("连接接口失败，请检查网络或切换备选线路: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, errors.New("密钥验证未通过：该密钥不是当前站点的有效密钥或已被禁用")
+		return nil, false, 0, errors.New("密钥验证未通过：该密钥不是当前站点的有效密钥或已被禁用")
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		retrySec, serverMsg := parseRateLimitResponse(body, resp.Header.Get("Retry-After"))
+		cooldownUntil := time.Now().Add(time.Duration(retrySec) * time.Second)
+		modelsCacheMu.Lock()
+		entry, ok := modelsCache[cacheKey]
+		if !ok {
+			entry = &modelsCacheEntry{}
+			modelsCache[cacheKey] = entry
+		}
+		entry.cooldownUntil = cooldownUntil
+		if len(entry.models) > 0 {
+			cp := append([]string(nil), entry.models...)
+			modelsCacheMu.Unlock()
+			return cp, true, retrySec, nil
+		}
+		modelsCacheMu.Unlock()
+		return nil, false, retrySec, &RateLimitError{
+			Endpoint:      base + "/v1/models",
+			RetryAfterSec: retrySec,
+			ServerMessage: serverMsg,
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("接口返回异常（HTTP %d）", resp.StatusCode)
+		return nil, false, 0, fmt.Errorf("接口返回异常（HTTP %d）", resp.StatusCode)
 	}
 	var parsed struct {
 		Data []struct {
@@ -958,7 +1135,7 @@ func ListModels(ctx context.Context, apiBaseURL, apiKey string) ([]string, error
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, errors.New("解析 6606 模型列表失败")
+		return nil, false, 0, errors.New("解析模型列表失败")
 	}
 	seen := make(map[string]struct{}, len(parsed.Data))
 	out := make([]string, 0, len(parsed.Data))
@@ -974,5 +1151,13 @@ func ListModels(ctx context.Context, apiBaseURL, apiKey string) ([]string, error
 		out = append(out, id)
 	}
 	sort.Strings(out)
-	return out, nil
+
+	modelsCacheMu.Lock()
+	modelsCache[cacheKey] = &modelsCacheEntry{
+		models:        append([]string(nil), out...),
+		fetchedAt:     time.Now(),
+		cooldownUntil: time.Time{},
+	}
+	modelsCacheMu.Unlock()
+	return out, false, 0, nil
 }

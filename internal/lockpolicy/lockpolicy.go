@@ -33,6 +33,7 @@ type LockStatus struct {
 	UserConfigTampered bool     `json:"user_config_tampered"`
 	UserConfigProvider string   `json:"user_config_provider"`
 	ForeignSystemLock  bool     `json:"foreign_system_lock"`
+	ChineseUIEnabled   bool     `json:"chinese_ui_enabled"`
 	RequirementsPath   string   `json:"requirements_path"`
 	CatalogPath        string   `json:"catalog_path"`
 }
@@ -281,6 +282,9 @@ func InstallMediaSkillAndMCP(cfg *config.AppConfig) (skillPaths []string, mcpPat
 			}
 		}
 		nextText := upsertMCPServerOnly(oldText, prof.MCPServerName, mcpPath, mcpArgs)
+		if cfg == nil || cfg.ShouldForceChineseUI() {
+			nextText = UpsertDesktopLocale(nextText, "zh-CN")
+		}
 		if err := writeFileAtomic(cfgPath, []byte(nextText), 0o600); err != nil {
 			return skillPaths, mcpPath, err
 		}
@@ -409,6 +413,7 @@ func InspectStatus() LockStatus {
 					st.UserConfigTampered = true
 				}
 			}
+			st.ChineseUIEnabled = HasDesktopLocale(txt, "zh-CN")
 		}
 	}
 	for _, dir := range MediaSkillInstallDirs() {
@@ -618,6 +623,9 @@ func ApplyUserConfig(cfg *config.AppConfig, defaultModel string) (backupPath str
 		config.SystemMCPBinPath(),
 		mcpArgs,
 	)
+	if cfg == nil || cfg.ShouldForceChineseUI() {
+		nextText = UpsertDesktopLocale(nextText, "zh-CN")
+	}
 	if readErr == nil && string(oldBytes) != nextText {
 		backupPath = cfgPath + ".before-managed-" + time.Now().Format("20060102-150405")
 		_ = os.WriteFile(backupPath, oldBytes, 0o600)
@@ -626,6 +634,172 @@ func ApplyUserConfig(cfg *config.AppConfig, defaultModel string) (backupPath str
 		return backupPath, err
 	}
 	return backupPath, nil
+}
+
+// EnsureCodexChineseUI 将 `~/.codex/config.toml` 的 `[desktop]` 语言项设为简体中文（`localeOverride = "zh-CN"`），
+// 或在用户关闭自动中文开关时安全移除该覆盖项，保留文件中的所有其他配置。
+func EnsureCodexChineseUI(enabled bool) error {
+	codexHome, err := config.CodexHomeDir()
+	if err != nil || codexHome == "" {
+		return err
+	}
+	if err := os.MkdirAll(codexHome, 0o755); err != nil {
+		return err
+	}
+	cfgPath := filepath.Join(codexHome, "config.toml")
+	oldBytes, readErr := os.ReadFile(cfgPath)
+	oldText := ""
+	if readErr == nil {
+		oldText = strings.TrimPrefix(string(oldBytes), "\uFEFF")
+	}
+	var nextText string
+	if enabled {
+		nextText = UpsertDesktopLocale(oldText, "zh-CN")
+	} else {
+		if readErr != nil {
+			return nil
+		}
+		nextText = RemoveDesktopLocale(oldText)
+	}
+	if readErr == nil && string(oldBytes) == nextText {
+		return nil
+	}
+	return writeFileAtomic(cfgPath, []byte(nextText), 0o600)
+}
+
+// HasDesktopLocale 检测 config.toml 的 `[desktop]` 段是否已配置指定语言（如 zh-CN）。
+func HasDesktopLocale(tomlText, locale string) bool {
+	norm := strings.ReplaceAll(strings.TrimPrefix(tomlText, "\uFEFF"), "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	inDesktop := false
+	reLocale := regexp.MustCompile(`^\s*localeOverride\s*=\s*["']([^"']+)["']`)
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "[") {
+			inDesktop = (trim == "[desktop]")
+			continue
+		}
+		if inDesktop {
+			if m := reLocale.FindStringSubmatch(line); len(m) == 2 {
+				return strings.EqualFold(strings.TrimSpace(m[1]), strings.TrimSpace(locale))
+			}
+		}
+	}
+	return false
+}
+
+// UpsertDesktopLocale 在不破坏其他配置的前提下，确保 `[desktop]` 段中写入 `localeOverride = "<locale>"`。
+func UpsertDesktopLocale(oldText, locale string) string {
+	locale = strings.TrimSpace(locale)
+	if locale == "" {
+		locale = "zh-CN"
+	}
+	norm := strings.ReplaceAll(strings.TrimPrefix(oldText, "\uFEFF"), "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	reLocale := regexp.MustCompile(`^\s*localeOverride\s*=`)
+
+	desktopStart := -1
+	desktopEnd := len(lines)
+	for i, line := range lines {
+		trim := strings.TrimSpace(line)
+		if trim == "[desktop]" {
+			desktopStart = i
+			for j := i + 1; j < len(lines); j++ {
+				if strings.HasPrefix(strings.TrimSpace(lines[j]), "[") {
+					desktopEnd = j
+					break
+				}
+			}
+			break
+		}
+	}
+
+	assignLine := "localeOverride = " + strconv.Quote(locale)
+	var outLines []string
+	if desktopStart >= 0 {
+		replaced := false
+		insertIdx := desktopEnd
+		for insertIdx > desktopStart+1 && strings.TrimSpace(lines[insertIdx-1]) == "" {
+			insertIdx--
+		}
+		for i := 0; i < len(lines); i++ {
+			if i > desktopStart && i < desktopEnd && reLocale.MatchString(lines[i]) {
+				if !replaced {
+					outLines = append(outLines, assignLine)
+					replaced = true
+				}
+				continue
+			}
+			if !replaced && i == insertIdx {
+				outLines = append(outLines, assignLine)
+				replaced = true
+			}
+			outLines = append(outLines, lines[i])
+		}
+		if !replaced {
+			outLines = append(outLines, assignLine)
+		}
+	} else {
+		trimmed := strings.TrimRight(norm, "\n")
+		if trimmed == "" {
+			outLines = []string{"[desktop]", assignLine}
+		} else {
+			outLines = append(strings.Split(trimmed, "\n"), "", "[desktop]", assignLine)
+		}
+	}
+
+	res := strings.TrimRight(strings.Join(outLines, "\n"), "\n") + "\n"
+	if runtime.GOOS == "windows" {
+		res = strings.ReplaceAll(res, "\n", "\r\n")
+	}
+	return res
+}
+
+// RemoveDesktopLocale 从 `[desktop]` 段中移除 `localeOverride` 行（若该段变空则一并清理）。
+func RemoveDesktopLocale(oldText string) string {
+	norm := strings.ReplaceAll(strings.TrimPrefix(oldText, "\uFEFF"), "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	reLocale := regexp.MustCompile(`^\s*localeOverride\s*=`)
+
+	inDesktop := false
+	desktopIdx := -1
+	desktopHasOther := false
+	filtered := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "[") {
+			if inDesktop && !desktopHasOther && desktopIdx >= 0 && desktopIdx < len(filtered) {
+				filtered = append(filtered[:desktopIdx], filtered[desktopIdx+1:]...)
+			}
+			inDesktop = (trim == "[desktop]")
+			if inDesktop {
+				desktopIdx = len(filtered)
+				desktopHasOther = false
+			}
+			filtered = append(filtered, line)
+			continue
+		}
+		if inDesktop {
+			if reLocale.MatchString(line) {
+				continue
+			}
+			if trim != "" && !strings.HasPrefix(trim, "#") {
+				desktopHasOther = true
+			}
+		}
+		filtered = append(filtered, line)
+	}
+	if inDesktop && !desktopHasOther && desktopIdx >= 0 && desktopIdx < len(filtered) {
+		filtered = append(filtered[:desktopIdx], filtered[desktopIdx+1:]...)
+	}
+	res := strings.TrimRight(strings.Join(filtered, "\n"), "\n")
+	if res != "" {
+		res += "\n"
+	}
+	if runtime.GOOS == "windows" {
+		res = strings.ReplaceAll(res, "\n", "\r\n")
+	}
+	return res
 }
 
 // MergeUserConfigTOML 保留向后兼容签名（用于单元测试与主站默认参数）。

@@ -129,3 +129,62 @@ func TestInstallMediaSkillFilesDualDirectoryAndOpenAIYAML(t *testing.T) {
 		}
 	}
 }
+
+func TestUpsertAndRemoveDesktopLocalePreservesOtherKeys(t *testing.T) {
+	// 1. 无 [desktop] 段时自动追加
+	created := UpsertDesktopLocale("model_provider = \"cwj6606\"\n", "zh-CN")
+	if !HasDesktopLocale(created, "zh-CN") || !strings.Contains(created, "[desktop]") {
+		t.Fatalf("expected [desktop] with zh-CN, got:\n%s", created)
+	}
+
+	// 2. 已有 [desktop] 段和其他键 + [desktop.layout] 子表时，保留一切其他配置并更新语言
+	existing := `model_provider = "cwj6606"
+
+[desktop]
+theme = "light"
+localeOverride = "en-US"
+
+[desktop.layout]
+sidebar = "expanded"
+`
+	updated := UpsertDesktopLocale(existing, "zh-CN")
+	if !HasDesktopLocale(updated, "zh-CN") {
+		t.Fatalf("expected localeOverride updated to zh-CN, got:\n%s", updated)
+	}
+	if strings.Contains(updated, "en-US") {
+		t.Fatalf("expected old en-US replaced, got:\n%s", updated)
+	}
+	if !strings.Contains(updated, `theme = "light"`) || !strings.Contains(updated, `[desktop.layout]`) || !strings.Contains(updated, `sidebar = "expanded"`) {
+		t.Fatalf("expected other desktop keys and subtables preserved, got:\n%s", updated)
+	}
+
+	// 3. RemoveDesktopLocale 保留同段其他键
+	removedKeep := RemoveDesktopLocale(updated)
+	if HasDesktopLocale(removedKeep, "zh-CN") || !strings.Contains(removedKeep, `theme = "light"`) || !strings.Contains(removedKeep, `[desktop]`) {
+		t.Fatalf("expected locale removed but other [desktop] keys kept, got:\n%s", removedKeep)
+	}
+
+	// 4. 仅含 localeOverride 的 [desktop] 段在移除后应连空段头一起清理
+	removedEmpty := RemoveDesktopLocale(created)
+	if strings.Contains(removedEmpty, "[desktop]") || strings.Contains(removedEmpty, "localeOverride") {
+		t.Fatalf("expected empty [desktop] removed, got:\n%s", removedEmpty)
+	}
+
+	// 5. EnsureCodexChineseUI 端到端落盘测试
+	tmpHome := t.TempDir()
+	t.Setenv("CODEX_HOME", filepath.Join(tmpHome, ".codex"))
+	if err := EnsureCodexChineseUI(true); err != nil {
+		t.Fatalf("EnsureCodexChineseUI(true) failed: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(tmpHome, ".codex", "config.toml"))
+	if err != nil || !HasDesktopLocale(string(b), "zh-CN") {
+		t.Fatalf("expected zh-CN written to config.toml, err=%v content=%s", err, string(b))
+	}
+	if err := EnsureCodexChineseUI(false); err != nil {
+		t.Fatalf("EnsureCodexChineseUI(false) failed: %v", err)
+	}
+	b2, err := os.ReadFile(filepath.Join(tmpHome, ".codex", "config.toml"))
+	if err != nil || HasDesktopLocale(string(b2), "zh-CN") {
+		t.Fatalf("expected zh-CN removed from config.toml, err=%v content=%s", err, string(b2))
+	}
+}

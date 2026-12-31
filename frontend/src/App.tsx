@@ -14,7 +14,9 @@ import {
   Home,
   Image as ImageIcon,
   KeyRound,
+  Languages,
   LogOut,
+  Mail,
   Megaphone,
   MessageSquareCode,
   Package,
@@ -27,6 +29,8 @@ import {
   Sparkles,
   Trash2,
   Unlock,
+  UserPlus,
+  Wallet,
   X,
   Zap,
 } from "lucide-react";
@@ -46,6 +50,7 @@ import {
   UpdateProgress,
 } from "./api";
 import TourOverlay, { TourStep } from "./TourOverlay";
+import TopUpModal from "./TopUpModal";
 
 type TabKey = "home" | "guide" | "keys" | "media" | "settings";
 type RoleKey = "chat" | "image" | "video";
@@ -175,8 +180,8 @@ export default function App() {
   // Codex 启动器首次未配置 site.json 时的域名输入
   const [siteDomainInput, setSiteDomainInput] = useState("");
 
-  // 登录与分组状态（支持浏览器一键授权、系统访问令牌免 Turnstile 登录、账号密码登录）
-  const [loginMethod, setLoginMethod] = useState<"token" | "password">("password");
+  // 登录、注册与分组状态（支持浏览器一键授权、系统访问令牌免 Turnstile 登录、账号密码登录、端内免费注册）
+  const [loginMethod, setLoginMethod] = useState<"token" | "password" | "register">("password");
   const [loginMethodPicked, setLoginMethodPicked] = useState(false);
   const [accessUserID, setAccessUserID] = useState("");
   const [accessTokenInput, setAccessTokenInput] = useState("");
@@ -186,6 +191,16 @@ export default function App() {
   const [twoFACode, setTwoFACode] = useState("");
   const [groups, setGroups] = useState<GroupItem[]>([]);
   const [mediaSaved, setMediaSaved] = useState(false);
+
+  // 注册新账号与在线充值弹窗状态
+  const [topUpModalOpen, setTopUpModalOpen] = useState(false);
+  const [regUsername, setRegUsername] = useState("");
+  const [regPassword, setRegPassword] = useState("");
+  const [regPassword2, setRegPassword2] = useState("");
+  const [regEmail, setRegEmail] = useState("");
+  const [regCode, setRegCode] = useState("");
+  const [regAffCode, setRegAffCode] = useState("");
+  const [regCodeCooldown, setRegCodeCooldown] = useState(0);
 
   // 三个密钥槽位的输入状态
   const [roleTab, setRoleTab] = useState<Record<RoleKey, "auto" | "manual">>({
@@ -407,6 +422,15 @@ export default function App() {
     }, 1500);
     return () => window.clearTimeout(timer);
   }, [dash, autoCheckedOnce]);
+
+  // 注册邮箱验证码 60 秒倒计时
+  useEffect(() => {
+    if (regCodeCooldown <= 0) return;
+    const t = window.setInterval(() => {
+      setRegCodeCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [regCodeCooldown > 0]);
 
   const brand = dash?.site.brand_name || "6606.ai";
   const isMacOS = dash?.platform === "darwin";
@@ -756,6 +780,68 @@ export default function App() {
       notify("ok", res.message);
     });
 
+  const handleRefreshBalance = () =>
+    run("正在查询账户最新余额...", async () => {
+      const res = await api.refreshAccountBalance();
+      applyDashboard(res.dashboard);
+      notify("ok", res.message);
+    });
+
+  const handleSendRegisterCode = () =>
+    run("正在发送注册邮箱验证码...", async () => {
+      if (!regEmail.trim() || !regEmail.includes("@")) {
+        throw new Error("请先填写正确的邮箱地址");
+      }
+      const res = await api.sendRegisterEmailCode(regEmail.trim());
+      applyDashboard(res.dashboard);
+      setRegCodeCooldown(60);
+      notify("ok", res.message);
+    });
+
+  const handleRegisterAccount = () =>
+    run("正在注册新账号并自动登录配置分组密钥...", async () => {
+      const u = regUsername.trim();
+      if (u.length < 3 || u.length > 20) {
+        throw new Error("用户名长度需在 3～20 位之间（建议字母和数字）");
+      }
+      if (regPassword.length < 8 || regPassword.length > 20) {
+        throw new Error("登录密码长度需在 8～20 位之间");
+      }
+      if (regPassword !== regPassword2) {
+        throw new Error("两次输入的登录密码不一致，请核对");
+      }
+      const res = await api.registerAccount(
+        u,
+        regPassword,
+        regEmail.trim(),
+        regCode.trim(),
+        regAffCode.trim()
+      );
+      applyDashboard(res.dashboard);
+      if (res.groups && res.groups.length > 0) {
+        applyGroupsAndAutoPick(res.groups, res.dashboard.config, res.dashboard.cloud_defaults);
+      }
+      setRegPassword("");
+      setRegPassword2("");
+      setRegCode("");
+      setLoginMethod("password");
+      notify("ok", res.message, !!res.need_restart_codex);
+      if (res.need_restart_codex) {
+        maybePromptRestart(res);
+      }
+    });
+
+  const handleToggleForceChineseUI = (enabled: boolean) =>
+    run(
+      enabled ? "正在将 Codex 界面切换为简体中文..." : "正在恢复 Codex 默认界面语言...",
+      async () => {
+        const res = await api.setForceChineseUI(enabled);
+        applyDashboard(res.dashboard);
+        notify("ok", res.message, !!res.need_restart_codex);
+        maybePromptRestart(res);
+      }
+    );
+
   const handleAutoBind = (role: RoleKey, overrideGroup?: string) =>
     run("正在自动同步分组密钥与最新模型...", async () => {
       const groupName = (overrideGroup ?? selectedGroup[role]).trim();
@@ -913,6 +999,7 @@ export default function App() {
   const appTitle = isLauncherEdition ? `${brand} · Codex 启动器` : "6606.ai Codex 管家";
   const minimizeOnClose = cfg.minimize_on_close !== false;
   const autoCheckUpdate = cfg.auto_check_update !== false;
+  const forceChineseUI = cfg.force_chinese_ui !== false;
   const rememberLogin = cfg.remember_login !== false;
 
   // Codex 启动器版若尚未配置 site.json 域名，展示极简的一行域名配置页（零“代理商”字眼）
@@ -1242,6 +1329,54 @@ export default function App() {
           <Settings size={17} /> {isAdmin ? "线路与管理员高级" : "线路与模型设置"}
         </button>
 
+        {/* 左侧栏常驻：账户余额与快捷充值 / 注册入口 */}
+        {dash.logged_in && dash.balance ? (
+          <div className="sidebar-balance-box">
+            <div className="sidebar-balance-top">
+              <span style={{ fontSize: 11, color: "#93c5fd", fontWeight: 600 }}>账户可用余额</span>
+              <span style={{ fontSize: 10.5, color: "#cbd5e1", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 96 }}>
+                {dash.balance.username}
+              </span>
+            </div>
+            <div className="sidebar-balance-amt">{dash.balance.balance_text}</div>
+            <div className="sidebar-balance-actions">
+              <button
+                className="sidebar-topup-btn"
+                type="button"
+                onClick={() => setTopUpModalOpen(true)}
+              >
+                <Wallet size={12} /> 在线充值
+              </button>
+              <button
+                className="sidebar-refresh-btn"
+                type="button"
+                title="立即刷新余额"
+                disabled={!!busy}
+                onClick={handleRefreshBalance}
+              >
+                <RefreshCw size={12} />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="sidebar-balance-box" style={{ background: "rgba(255,255,255,0.05)", borderColor: "rgba(148,163,184,0.22)" }}>
+            <div style={{ fontSize: 11.5, color: "#cbd5e1", marginBottom: 6 }}>
+              登录即可查余额、在线充值并自动配密钥
+            </div>
+            <button
+              className="sidebar-topup-btn"
+              type="button"
+              onClick={() => {
+                setTab("keys");
+                setLoginMethod("register");
+                setLoginMethodPicked(true);
+              }}
+            >
+              <UserPlus size={12} /> 注册 / 登录账号
+            </button>
+          </div>
+        )}
+
         {/* 左侧菜单常驻：中转站网址与线路快捷入口 */}
         <div className="sidebar-shortcuts">
           <div className="shortcut-heading">{brand} 中转站快捷入口</div>
@@ -1386,6 +1521,28 @@ export default function App() {
             </p>
           </div>
           <div className="row">
+            {dash.logged_in && dash.balance ? (
+              <button
+                className="topbar-balance-pill"
+                type="button"
+                title="点击打开余额查询与在线充值窗口"
+                onClick={() => setTopUpModalOpen(true)}
+              >
+                <Wallet size={14} /> 余额 {dash.balance.balance_text} · 充值
+              </button>
+            ) : (
+              <button
+                className="btn btn-sm"
+                type="button"
+                onClick={() => {
+                  setTab("keys");
+                  setLoginMethod("register");
+                  setLoginMethodPicked(true);
+                }}
+              >
+                <UserPlus size={14} color="#2563eb" /> 免费注册 / 登录
+              </button>
+            )}
             {updateInfo?.has_update && (
               <button className="btn btn-sm btn-primary" onClick={() => setUpdateModalOpen(true)}>
                 <Download size={14} /> 发现新版 v{updateInfo.latest_version}
@@ -2094,14 +2251,68 @@ export default function App() {
         {/* ==================== 账号与分组密钥 ==================== */}
         {tab === "keys" && (
           <>
+            {/* 已登录时展示实时余额与快捷充值卡 */}
+            {dash.logged_in && dash.balance && (
+              <div className="account-balance-card">
+                <div>
+                  <div style={{ fontSize: 12.5, color: "#475569", display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <Wallet size={15} color="#2563eb" />
+                    <span>
+                      <strong>{dash.balance.username}</strong> 的 {brand} 实时余额
+                    </span>
+                    {dash.balance.group && <span className="badge info">分组：{dash.balance.group}</span>}
+                  </div>
+                  <div className="balance-big-num" style={{ marginTop: 4 }}>
+                    {dash.balance.balance_text}
+                  </div>
+                  <div style={{ fontSize: 12, color: "#475569", marginTop: 3 }}>
+                    累计已用：<strong>{dash.balance.used_text}</strong> · 累计请求：
+                    <strong>{dash.balance.request_count}</strong> 次
+                    {dash.balance.updated_at ? ` · 刷新于 ${dash.balance.updated_at}` : ""}
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 8 }}>
+                  <button className="btn btn-sm" disabled={!!busy} onClick={handleRefreshBalance}>
+                    <RefreshCw size={13} /> 刷新余额
+                  </button>
+                  <button
+                    className="btn btn-primary"
+                    disabled={!!busy}
+                    onClick={() => setTopUpModalOpen(true)}
+                  >
+                    <Wallet size={15} /> 在线充值 / 兑换码
+                  </button>
+                  {site.site_url && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => api.openExternalURL(`${site.site_url.replace(/\/+$/, "")}/wallet`)}
+                    >
+                      <ExternalLink size={13} /> 网页钱包明细
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="card" data-tour="tour-login">
               <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
                 <div className="card-title" style={{ margin: 0 }}>
-                  <CheckCircle2 size={17} color="#2563eb" /> {brand} 账号一键登录（自动拉取可用分组）
+                  <CheckCircle2 size={17} color="#2563eb" /> {brand} 账号登录与免费注册
                   {dash.logged_in && <span className="badge ok">已登录：{cfg.username}</span>}
                   {isAdmin && <span className="badge warn">👑 {adminBadgeLabel}</span>}
                 </div>
                 <div className="row" style={{ gap: 6 }}>
+                  {!dash.logged_in && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setLoginMethod("register");
+                        setLoginMethodPicked(true);
+                      }}
+                    >
+                      <UserPlus size={13} color="#2563eb" /> 没有账号？免费注册
+                    </button>
+                  )}
                   {dash.logged_in && (
                     <button
                       className="btn btn-sm"
@@ -2202,6 +2413,16 @@ export default function App() {
                 >
                   账号密码登录{site.turnstile_check ? "（需站点关闭人机验证）" : ""}
                 </button>
+                <button
+                  className={`seg-tab ${loginMethod === "register" ? "active" : ""}`}
+                  onClick={() => {
+                    setLoginMethod("register");
+                    setLoginMethodPicked(true);
+                  }}
+                >
+                  <UserPlus size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+                  注册新账号
+                </button>
               </div>
 
               {loginMethod === "token" ? (
@@ -2238,6 +2459,154 @@ export default function App() {
                   <div style={{ fontSize: 12, color: "#64748b", marginTop: 8 }}>
                     💡 获取方式：点右边「去网页获取 ID 与令牌」登录网页 → 在「个人设置 / 账号设置」里查看你的数字用户 ID，并点「生成系统访问令牌」复制粘贴到这里即可（永不过期、不触发人机验证）。
                   </div>
+                </div>
+              ) : loginMethod === "register" ? (
+                <div>
+                  {!site.register_enabled || !site.password_register_enabled ? (
+                    <div className="row" style={{ justifyContent: "space-between", background: "#f8fafc", padding: "12px 14px", borderRadius: 10, border: "1px solid #e2e8f0" }}>
+                      <span style={{ fontSize: 13, color: "#475569" }}>
+                        当前站点暂未开放端内账号密码注册，请前往官网查看可用的注册方式。
+                      </span>
+                      {site.site_url && (
+                        <button
+                          className="btn btn-sm btn-primary"
+                          onClick={() => api.openExternalURL(`${site.site_url.replace(/\/+$/, "")}/register`)}
+                        >
+                          <ExternalLink size={13} /> 前往官网注册
+                        </button>
+                      )}
+                    </div>
+                  ) : site.turnstile_check ? (
+                    <div
+                      style={{
+                        background: "#eff6ff",
+                        border: "1px solid #bfdbfe",
+                        borderRadius: 11,
+                        padding: "12px 14px",
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 12,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ fontSize: 12.5, color: "#1e40af", flex: 1, minWidth: 240 }}>
+                        🛡 <strong>{brand}</strong> 当前开启了 Cloudflare 人机验证，注册需要在浏览器里点一下人机校验。注册完后回到这里点上方蓝色 <strong>「浏览器一键授权登录」</strong> 即可一键同步账号和密钥！
+                      </div>
+                      {site.site_url && (
+                        <button
+                          className="btn btn-primary"
+                          onClick={() => api.openExternalURL(`${site.site_url.replace(/\/+$/, "")}/register`)}
+                        >
+                          <ExternalLink size={14} /> 去网页免费注册
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 11, padding: "14px 16px" }}>
+                      <div className="grid-2" style={{ gap: 10, marginBottom: 10 }}>
+                        <div className="field" style={{ marginBottom: 0 }}>
+                          <label>用户名（3～20 位字母或数字）</label>
+                          <input
+                            className="input"
+                            placeholder="例如 zhangsan2026"
+                            value={regUsername}
+                            onChange={(e) => setRegUsername(e.target.value)}
+                          />
+                        </div>
+                        <div className="field" style={{ marginBottom: 0 }}>
+                          <label>邀请码（{site.invitation_code_required ? "必填" : "选填"}）</label>
+                          <input
+                            className="input"
+                            placeholder={site.invitation_code_required ? "请填写邀请码" : "没有可留空"}
+                            value={regAffCode}
+                            onChange={(e) => setRegAffCode(e.target.value)}
+                          />
+                        </div>
+                        <div className="field" style={{ marginBottom: 0 }}>
+                          <label>登录密码（8～20 位）</label>
+                          <input
+                            type="password"
+                            className="input"
+                            placeholder="至少 8 位密码"
+                            value={regPassword}
+                            onChange={(e) => setRegPassword(e.target.value)}
+                          />
+                        </div>
+                        <div className="field" style={{ marginBottom: 0 }}>
+                          <label>确认登录密码</label>
+                          <input
+                            type="password"
+                            className="input"
+                            placeholder="再次输入密码"
+                            value={regPassword2}
+                            onChange={(e) => setRegPassword2(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      {site.email_verification && (
+                        <div className="grid-2" style={{ gap: 10, marginBottom: 12 }}>
+                          <div className="field" style={{ marginBottom: 0 }}>
+                            <label>邮箱地址（接收注册验证码）</label>
+                            <div className="row" style={{ gap: 6 }}>
+                              <input
+                                type="email"
+                                className="input"
+                                style={{ flex: 1 }}
+                                placeholder="例如 name@qq.com"
+                                value={regEmail}
+                                onChange={(e) => setRegEmail(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={!!busy || regCodeCooldown > 0 || !regEmail.trim()}
+                                onClick={handleSendRegisterCode}
+                              >
+                                <Mail size={13} />{" "}
+                                {regCodeCooldown > 0 ? `${regCodeCooldown}s 后重发` : "发验证码"}
+                              </button>
+                            </div>
+                          </div>
+                          <div className="field" style={{ marginBottom: 0 }}>
+                            <label>邮箱验证码</label>
+                            <input
+                              className="input"
+                              placeholder="填写邮件里收到的验证码"
+                              value={regCode}
+                              onChange={(e) => setRegCode(e.target.value)}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                        <span style={{ fontSize: 12, color: "#64748b" }}>
+                          注册成功后会自动为你登录并按云端推荐建好全部常用分组密钥！
+                        </span>
+                        <div className="row" style={{ gap: 8 }}>
+                          {site.site_url && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => api.openExternalURL(`${site.site_url.replace(/\/+$/, "")}/register`)}
+                            >
+                              <ExternalLink size={13} /> 网页注册
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={!!busy}
+                            onClick={handleRegisterAccount}
+                          >
+                            <UserPlus size={15} /> 立即注册并自动登录
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="row">
@@ -2665,6 +3034,26 @@ export default function App() {
                   onClick={openUninstallModal}
                 >
                   <Trash2 size={14} /> 彻底卸载 Codex
+                </button>
+              </div>
+
+              <div className="toggle-row" style={{ marginTop: 12, marginBottom: 0 }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <Languages size={15} color="#2563eb" /> 安装/启用后自动将 Codex 界面设为简体中文（zh-CN）
+                    {lock.chinese_ui_enabled && <span className="badge ok">已生效</span>}
+                  </div>
+                  <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+                    默认开启：在安装 Codex、应用配置或启动 Codex 时自动写入 <span className="mono">[desktop] localeOverride = &quot;zh-CN&quot;</span>，打开就是全中文菜单与设置页（小白不用自己找英文语言设置）。关闭后恢复系统默认语言。
+                  </div>
+                </div>
+                <button
+                  className={`btn btn-sm ${forceChineseUI ? "btn-primary" : ""}`}
+                  style={{ flexShrink: 0 }}
+                  disabled={!!busy}
+                  onClick={() => handleToggleForceChineseUI(!forceChineseUI)}
+                >
+                  {forceChineseUI ? "已开启（简体中文）" : "已关闭"}
                 </button>
               </div>
             </div>
@@ -3308,6 +3697,16 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* ==================== 在线充值（支付宝扫码 / 兑换码）弹窗 ==================== */}
+      <TopUpModal
+        open={topUpModalOpen}
+        site={site}
+        balance={dash.balance}
+        onClose={() => setTopUpModalOpen(false)}
+        onDashboardUpdate={applyDashboard}
+        onNotify={(kind, text) => notify(kind, text)}
+      />
 
       {/* ==================== 发现软件新版本自动更新弹窗 ==================== */}
       {updateModalOpen && updateInfo && updateInfo.has_update && (

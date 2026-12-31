@@ -51,8 +51,10 @@ type App struct {
 	capMu            sync.RWMutex
 	turnstileCheck   bool
 	browserAuthReady bool
+	siteStatus       *api6606.SiteStatusInfo
 	cloudDefaults    *api6606.ClientDefaults
 	cloudUpdatedAt   string
+	allowedTopUpURLs map[string]struct{}
 
 	browserAuthMu  sync.Mutex
 	browserAuthSrv *http.Server
@@ -256,6 +258,7 @@ func (a *App) applyAgentDiscovery(ctx context.Context, prof config.RuntimeProfil
 			prof.Routes = statusInfo.Routes
 		}
 		_, browserReady := a.fetchAndSyncCloudConfig(ctx, prof.SiteURL)
+		a.setSiteStatusInfo(statusInfo)
 		a.setSiteAuthCapabilities(statusInfo.TurnstileCheck, browserReady)
 		a.agentInitError = ""
 	} else if err != nil {
@@ -281,18 +284,24 @@ func (a *App) applyAgentDiscovery(ctx context.Context, prof config.RuntimeProfil
 }
 
 type SiteView struct {
-	Edition          string                  `json:"edition"` // "main" | "agent"
-	AgentConfigured  bool                    `json:"agent_configured"`
-	AgentConfigPath  string                  `json:"agent_config_path"`
-	AgentInitError   string                  `json:"agent_init_error"`
-	BrandName        string                  `json:"brand_name"`
-	ShortBadge       string                  `json:"short_badge"`
-	LogoURL          string                  `json:"logo_url"`
-	SiteURL          string                  `json:"site_url"`
-	DocsURL          string                  `json:"docs_url"`
-	TurnstileCheck   bool                    `json:"turnstile_check"`
-	BrowserAuthReady bool                    `json:"browser_auth_ready"`
-	Routes           []config.APIRouteOption `json:"routes"`
+	Edition                 string                  `json:"edition"` // "main" | "agent"
+	AgentConfigured         bool                    `json:"agent_configured"`
+	AgentConfigPath         string                  `json:"agent_config_path"`
+	AgentInitError          string                  `json:"agent_init_error"`
+	BrandName               string                  `json:"brand_name"`
+	ShortBadge              string                  `json:"short_badge"`
+	LogoURL                 string                  `json:"logo_url"`
+	SiteURL                 string                  `json:"site_url"`
+	DocsURL                 string                  `json:"docs_url"`
+	TurnstileCheck          bool                    `json:"turnstile_check"`
+	BrowserAuthReady        bool                    `json:"browser_auth_ready"`
+	RegisterEnabled         bool                    `json:"register_enabled"`
+	PasswordRegisterEnabled bool                    `json:"password_register_enabled"`
+	EmailVerification       bool                    `json:"email_verification"`
+	InvitationCodeRequired  bool                    `json:"invitation_code_required"`
+	CurrencySymbol          string                  `json:"currency_symbol"`
+	QuotaDisplayType        string                  `json:"quota_display_type"`
+	Routes                  []config.APIRouteOption `json:"routes"`
 }
 
 type CodexUpdateCheck struct {
@@ -306,6 +315,72 @@ type CodexUpdateCheck struct {
 	LatestSizeMB     float64 `json:"latest_size_mb"`
 	UpdatedAt        string  `json:"updated_at"`
 	Source           string  `json:"source"`
+}
+
+func (a *App) setSiteStatusInfo(st *api6606.SiteStatusInfo) {
+	if st == nil {
+		return
+	}
+	cp := *st
+	a.capMu.Lock()
+	a.siteStatus = &cp
+	a.capMu.Unlock()
+}
+
+func (a *App) getSiteStatusInfo() *api6606.SiteStatusInfo {
+	a.capMu.RLock()
+	defer a.capMu.RUnlock()
+	if a.siteStatus == nil {
+		return nil
+	}
+	cp := *a.siteStatus
+	return &cp
+}
+
+func (a *App) ensureSiteStatus(ctx context.Context) *api6606.SiteStatusInfo {
+	if st := a.getSiteStatusInfo(); st != nil {
+		return st
+	}
+	siteURL := config.GetActiveProfile().SiteURL
+	if a.client != nil && strings.TrimSpace(a.client.SiteURL) != "" {
+		siteURL = a.client.SiteURL
+	}
+	if st, err := api6606.FetchSiteStatus(ctx, siteURL); err == nil && st != nil {
+		a.setSiteStatusInfo(st)
+		return st
+	}
+	return nil
+}
+
+func (a *App) registerAllowedTopUpURLs(info *api6606.TopUpInfo) {
+	if info == nil {
+		return
+	}
+	a.capMu.Lock()
+	defer a.capMu.Unlock()
+	if a.allowedTopUpURLs == nil {
+		a.allowedTopUpURLs = make(map[string]struct{})
+	}
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if u, err := url.Parse(raw); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" {
+			a.allowedTopUpURLs[strings.ToLower(u.Hostname())] = struct{}{}
+		}
+	}
+	add(info.TopUpLink)
+	for _, item := range info.TopUpLinks {
+		add(item.URL)
+	}
+}
+
+func (a *App) isAllowedTopUpHost(host string) bool {
+	a.capMu.RLock()
+	defer a.capMu.RUnlock()
+	if len(a.allowedTopUpURLs) == 0 {
+		return false
+	}
+	_, ok := a.allowedTopUpURLs[strings.ToLower(strings.TrimSpace(host))]
+	return ok
 }
 
 func (a *App) setSiteAuthCapabilities(turnstileCheck, browserAuthReady bool) {
@@ -438,6 +513,7 @@ func (a *App) fetchAndSyncCloudConfig(ctx context.Context, siteURL string) (*api
 func (a *App) syncSiteAuthCapabilities(ctx context.Context, siteURL string) {
 	var turnstileOn bool
 	if st, err := api6606.FetchSiteStatus(ctx, siteURL); err == nil && st != nil {
+		a.setSiteStatusInfo(st)
 		turnstileOn = st.TurnstileCheck
 	}
 	_, browserReady := a.fetchAndSyncCloudConfig(ctx, siteURL)
@@ -451,6 +527,7 @@ type DashboardState struct {
 	Site             SiteView                `json:"site"`
 	Config           *config.AppConfig       `json:"config"`
 	CloudDefaults    *api6606.ClientDefaults `json:"cloud_defaults,omitempty"`
+	Balance          *api6606.AccountBalance `json:"balance,omitempty"`
 	Codex            installer.CodexStatus   `json:"codex"`
 	Lock             lockpolicy.LockStatus   `json:"lock"`
 	SetupReady       bool                    `json:"setup_ready"`
@@ -461,6 +538,14 @@ type DashboardState struct {
 	AutoStartEnabled bool                    `json:"auto_start_enabled"`
 	AppVersion       string                  `json:"app_version"`
 	Platform         string                  `json:"platform"`
+}
+
+type HuifuQueryResult struct {
+	TradeNo   string         `json:"trade_no"`
+	Status    string         `json:"status"`
+	Paid      bool           `json:"paid"`
+	Message   string         `json:"message"`
+	Dashboard DashboardState `json:"dashboard"`
 }
 
 type ActionResult struct {
@@ -531,34 +616,64 @@ func (a *App) GetDashboard() DashboardState {
 		viewCfg.OfflineDownloadURL = ""
 		viewCfg.ManifestURL = ""
 		viewLock = lockpolicy.LockStatus{
-			MCPBinaryReady: lockSt.MCPBinaryReady,
-			MCPRegistered:  lockSt.MCPRegistered,
-			SkillInstalled: lockSt.SkillInstalled,
-			SkillPaths:     lockSt.SkillPaths,
-			MCPBinaryPath:  lockSt.MCPBinaryPath,
-			CatalogExists:  lockSt.CatalogExists,
+			MCPBinaryReady:   lockSt.MCPBinaryReady,
+			MCPRegistered:    lockSt.MCPRegistered,
+			SkillInstalled:   lockSt.SkillInstalled,
+			SkillPaths:       lockSt.SkillPaths,
+			MCPBinaryPath:    lockSt.MCPBinaryPath,
+			CatalogExists:    lockSt.CatalogExists,
+			ChineseUIEnabled: lockSt.ChineseUIEnabled,
 		}
 	}
 
 	turnstileOn, browserReady := a.getSiteAuthCapabilities()
+	siteSt := a.getSiteStatusInfo()
+	registerEnabled := true
+	passwordRegisterEnabled := true
+	emailVerification := true
+	inviteRequired := false
+	currencySymbol := "¥"
+	quotaDisplayType := "CNY"
+	if siteSt != nil {
+		registerEnabled = siteSt.RegisterEnabled
+		passwordRegisterEnabled = siteSt.PasswordRegisterEnabled
+		emailVerification = siteSt.EmailVerification
+		inviteRequired = siteSt.InvitationCodeRequired
+		if dt := strings.ToUpper(strings.TrimSpace(siteSt.QuotaDisplayType)); dt != "" {
+			quotaDisplayType = dt
+		}
+		_, currencySymbol = api6606.FormatQuota(0, siteSt)
+	}
+
+	var balance *api6606.AccountBalance
+	if loggedIn {
+		balance = api6606.BuildAccountBalance(a.client.User, siteSt)
+	}
 
 	return DashboardState{
 		Site: SiteView{
-			Edition:          string(prof.Edition),
-			AgentConfigured:  prof.AgentConfigured,
-			AgentConfigPath:  prof.AgentConfigPath,
-			AgentInitError:   a.agentInitError,
-			BrandName:        prof.BrandName,
-			ShortBadge:       prof.ShortBadge,
-			LogoURL:          prof.LogoURL,
-			SiteURL:          prof.SiteURL,
-			DocsURL:          prof.DocsURL,
-			TurnstileCheck:   turnstileOn,
-			BrowserAuthReady: browserReady,
-			Routes:           prof.Routes,
+			Edition:                 string(prof.Edition),
+			AgentConfigured:         prof.AgentConfigured,
+			AgentConfigPath:         prof.AgentConfigPath,
+			AgentInitError:          a.agentInitError,
+			BrandName:               prof.BrandName,
+			ShortBadge:              prof.ShortBadge,
+			LogoURL:                 prof.LogoURL,
+			SiteURL:                 prof.SiteURL,
+			DocsURL:                 prof.DocsURL,
+			TurnstileCheck:          turnstileOn,
+			BrowserAuthReady:        browserReady,
+			RegisterEnabled:         registerEnabled,
+			PasswordRegisterEnabled: passwordRegisterEnabled,
+			EmailVerification:       emailVerification,
+			InvitationCodeRequired:  inviteRequired,
+			CurrencySymbol:          currencySymbol,
+			QuotaDisplayType:        quotaDisplayType,
+			Routes:                  prof.Routes,
 		},
 		Config:           &viewCfg,
 		CloudDefaults:    a.getCloudDefaults(),
+		Balance:          balance,
 		Codex:            codexSt,
 		Lock:             viewLock,
 		SetupReady:       setupReady,
@@ -850,6 +965,10 @@ func (a *App) Login6606(username, password string) (*api6606.LoginResult, error)
 		return res, nil
 	}
 	a.pendingLoginPass = ""
+	a.ensureSiteStatus(a.bgCtx())
+	if fullUser, uerr := a.client.GetSelf(a.bgCtx()); uerr == nil && fullUser != nil {
+		res.User = *fullUser
+	}
 	cfg, _ := config.Load()
 	cfg.Username = res.User.Username
 	cfg.UserID = res.User.ID
@@ -865,6 +984,10 @@ func (a *App) Verify2FA6606(code string) (*api6606.LoginResult, error) {
 	}
 	pw := a.pendingLoginPass
 	a.pendingLoginPass = ""
+	a.ensureSiteStatus(a.bgCtx())
+	if fullUser, uerr := a.client.GetSelf(a.bgCtx()); uerr == nil && fullUser != nil {
+		res.User = *fullUser
+	}
 	cfg, _ := config.Load()
 	cfg.Username = res.User.Username
 	cfg.UserID = res.User.ID
@@ -878,6 +1001,7 @@ func (a *App) LoginWithAccessToken(userID int, accessToken string) (*api6606.Log
 	if a.edition == config.EditionAgent && !config.GetActiveProfile().AgentConfigured {
 		return nil, errors.New("请先在程序同目录的 site.json 中填写站点域名")
 	}
+	a.ensureSiteStatus(a.bgCtx())
 	user, err := a.client.LoginWithAccessToken(a.bgCtx(), userID, accessToken)
 	if err != nil {
 		return nil, err
@@ -1081,14 +1205,19 @@ func (a *App) TryAutoLogin() AutoLoginResult {
 		freshClient := api6606.NewClientForSite(a.client.SiteURL)
 		if loginRes, lerr := freshClient.Login(ctx, cred.Username, cred.Password); lerr == nil && loginRes != nil && !loginRes.Need2FA && loginRes.User.ID > 0 {
 			a.client = freshClient
-			u := loginRes.User
-			loggedUser = &u
+			if fullUser, uerr := a.client.GetSelf(ctx); uerr == nil && fullUser != nil {
+				loggedUser = fullUser
+			} else {
+				u := loginRes.User
+				loggedUser = &u
+			}
 		}
 	}
 	if loggedUser == nil {
 		return AutoLoginResult{Dashboard: a.GetDashboard()}
 	}
 
+	a.ensureSiteStatus(ctx)
 	cfg.Username = loggedUser.Username
 	cfg.UserID = loggedUser.ID
 	_ = config.Save(cfg)
@@ -1168,6 +1297,218 @@ func (a *App) Logout6606() *ActionResult {
 
 func (a *App) FetchGroups6606() ([]api6606.GroupItem, error) {
 	return a.client.GetUserGroups(a.bgCtx())
+}
+
+// RefreshAccountBalance 刷新当前登录账号的实时余额、已用额度与请求次数（走 /api/user/self，不触发 /v1/models 限频）。
+func (a *App) RefreshAccountBalance() (*ActionResult, error) {
+	if a.client == nil || a.client.User == nil || a.client.User.ID <= 0 {
+		return nil, errors.New("请先登录账号后再查询余额")
+	}
+	ctx := a.bgCtx()
+	a.ensureSiteStatus(ctx)
+	user, err := a.client.GetSelf(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bal := api6606.BuildAccountBalance(user, a.getSiteStatusInfo())
+	msg := fmt.Sprintf("余额已刷新：当前可用 %s（累计已用 %s，调用 %d 次）。", bal.BalanceText, bal.UsedText, bal.RequestCount)
+	return &ActionResult{
+		Success:   true,
+		Message:   msg,
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
+// SendRegisterEmailCode 发送注册邮箱验证码（仅在站点未开启 Cloudflare Turnstile 人机验证时支持端内直发）。
+func (a *App) SendRegisterEmailCode(email string) (*ActionResult, error) {
+	if a.edition == config.EditionAgent && !config.GetActiveProfile().AgentConfigured {
+		return nil, errors.New("请先在程序同目录的 site.json 中填写站点域名")
+	}
+	ctx := a.bgCtx()
+	st := a.ensureSiteStatus(ctx)
+	if st != nil && st.TurnstileCheck {
+		return nil, errors.New("当前站点已开启人机验证，请点「去网页免费注册」完成注册后再回到软件登录")
+	}
+	if err := a.client.SendRegisterEmailCode(ctx, email); err != nil {
+		return nil, err
+	}
+	return &ActionResult{
+		Success:   true,
+		Message:   "验证码已发送至你的邮箱（如 1 分钟内未收到请检查垃圾箱，或确认该邮箱尚未注册过）。",
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
+// RegisterAccount 在桌面端注册新账号，成功后自动登录、刷新余额并按云端推荐建好分组密钥。
+func (a *App) RegisterAccount(username, password, email, verificationCode, affCode string) (*AutoProvisionResult, error) {
+	if a.edition == config.EditionAgent && !config.GetActiveProfile().AgentConfigured {
+		return nil, errors.New("请先在程序同目录的 site.json 中填写站点域名")
+	}
+	ctx := a.bgCtx()
+	st := a.ensureSiteStatus(ctx)
+	if st != nil {
+		if !st.RegisterEnabled || !st.PasswordRegisterEnabled {
+			return nil, errors.New("当前站点暂未开放账号密码注册，请前往官网查看")
+		}
+		if st.TurnstileCheck {
+			return nil, errors.New("当前站点开启了 Cloudflare 人机验证，请点击「去网页免费注册」完成人机校验注册，再点「浏览器一键授权登录」")
+		}
+		if st.EmailVerification && (strings.TrimSpace(email) == "" || strings.TrimSpace(verificationCode) == "") {
+			return nil, errors.New("请先填写邮箱并输入收到的邮箱验证码")
+		}
+		if st.InvitationCodeRequired && strings.TrimSpace(affCode) == "" {
+			return nil, errors.New("当前站点要求填写邀请码才能注册")
+		}
+	}
+
+	if err := a.client.Register(ctx, api6606.RegisterRequest{
+		Username:         username,
+		Password:         password,
+		Email:            email,
+		VerificationCode: verificationCode,
+		AffCode:          affCode,
+	}); err != nil {
+		return nil, err
+	}
+
+	// 注册成功后自动登录并自动建好推荐分组密钥，做到真正零门槛上手
+	loginRes, err := a.Login6606(username, password)
+	if err != nil {
+		return &AutoProvisionResult{
+			Success:   true,
+			Message:   fmt.Sprintf("账号 %s 注册成功！自动登录时遇到提示：%v，请在下方手动登录一次。", strings.TrimSpace(username), err),
+			Dashboard: a.GetDashboard(),
+		}, nil
+	}
+	if loginRes.Need2FA {
+		return &AutoProvisionResult{
+			Success:   true,
+			Message:   fmt.Sprintf("账号 %s 注册成功！请完成两步验证登录。", strings.TrimSpace(username)),
+			Dashboard: a.GetDashboard(),
+		}, nil
+	}
+	prov, perr := a.autoProvisionMissingKeysInternal(ctx, true)
+	if perr != nil || prov == nil {
+		return &AutoProvisionResult{
+			Success:   true,
+			Message:   fmt.Sprintf("账号 %s 注册并自动登录成功！", loginRes.User.Username),
+			Dashboard: a.GetDashboard(),
+		}, nil
+	}
+	prov.Message = fmt.Sprintf("注册并自动登录成功！欢迎 %s，%s", loginRes.User.Username, prov.Message)
+	return prov, nil
+}
+
+// GetTopUpInfo 查询站点可用的充值方式、推荐金额档位、折扣与发卡链接。
+func (a *App) GetTopUpInfo() (*api6606.TopUpInfo, error) {
+	if a.client == nil || a.client.User == nil || a.client.User.ID <= 0 {
+		return nil, errors.New("请先登录账号后再打开充值中心")
+	}
+	ctx := a.bgCtx()
+	a.ensureSiteStatus(ctx)
+	info, err := a.client.GetTopUpInfo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	a.registerAllowedTopUpURLs(info)
+	return info, nil
+}
+
+// PreviewHuifuAmount 实时计算支付宝扫码充值的实付人民币金额（含站点折扣）。
+func (a *App) PreviewHuifuAmount(amount int64) (string, error) {
+	return a.client.PreviewHuifuAmount(a.bgCtx(), amount)
+}
+
+// CreateHuifuAlipayOrder 创建支付宝扫码充值订单并在本地生成付款二维码。
+func (a *App) CreateHuifuAlipayOrder(amount int64) (*api6606.HuifuOrder, error) {
+	return a.client.CreateHuifuAlipayOrder(a.bgCtx(), amount)
+}
+
+// QueryHuifuOrder 轮询检查支付宝扫码订单状态；支付成功后自动刷新实时余额。
+func (a *App) QueryHuifuOrder(tradeNo string) (*HuifuQueryResult, error) {
+	ctx := a.bgCtx()
+	st, err := a.client.QueryHuifuOrder(ctx, tradeNo)
+	if err != nil {
+		return nil, err
+	}
+	paid := strings.EqualFold(st.Status, "success")
+	msg := "等待扫码支付中..."
+	switch strings.ToLower(st.Status) {
+	case "success":
+		_, _ = a.client.GetSelf(ctx)
+		bal := api6606.BuildAccountBalance(a.client.User, a.getSiteStatusInfo())
+		if bal != nil {
+			msg = fmt.Sprintf("充值到账成功！当前账户余额：%s", bal.BalanceText)
+		} else {
+			msg = "充值到账成功！"
+		}
+	case "failed":
+		msg = "该笔订单支付失败，请重新发起充值。"
+	case "closed":
+		msg = "该笔订单已关闭或超时取消。"
+	}
+	return &HuifuQueryResult{
+		TradeNo:   st.TradeNo,
+		Status:    st.Status,
+		Paid:      paid,
+		Message:   msg,
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
+// CloseHuifuOrder 取消未支付的支付宝扫码订单。
+func (a *App) CloseHuifuOrder(tradeNo string) error {
+	return a.client.CloseHuifuOrder(a.bgCtx(), tradeNo)
+}
+
+// RedeemTopUpCode 使用兑换码给当前账号充值并自动刷新最新余额。
+func (a *App) RedeemTopUpCode(code string) (*ActionResult, error) {
+	ctx := a.bgCtx()
+	a.ensureSiteStatus(ctx)
+	quotaAdded, err := a.client.RedeemTopUpCode(ctx, code)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = a.client.GetSelf(ctx)
+	st := a.getSiteStatusInfo()
+	addedText, _ := api6606.FormatQuota(quotaAdded, st)
+	bal := api6606.BuildAccountBalance(a.client.User, st)
+	msg := fmt.Sprintf("兑换码充值成功！已到账 %s。", addedText)
+	if bal != nil {
+		msg = fmt.Sprintf("兑换码充值成功！本次到账 %s，当前最新余额 %s。", addedText, bal.BalanceText)
+	}
+	return &ActionResult{
+		Success:   true,
+		Message:   msg,
+		Dashboard: a.GetDashboard(),
+	}, nil
+}
+
+// SetForceChineseUI 开关「自动将官方 Codex 界面切换为简体中文（zh-CN）」并立即写入 ~/.codex/config.toml。
+func (a *App) SetForceChineseUI(enabled bool) (*ActionResult, error) {
+	cfg, _ := config.Load()
+	v := enabled
+	cfg.ForceChineseUI = &v
+	if err := config.Save(cfg); err != nil {
+		return nil, err
+	}
+	if err := lockpolicy.EnsureCodexChineseUI(enabled); err != nil {
+		return nil, fmt.Errorf("写入 Codex 语言配置失败: %w", err)
+	}
+	codexSt := installer.Detect(a.bgCtx())
+	msg := "已开启「自动设为简体中文界面」并写入 ~/.codex/config.toml（localeOverride = \"zh-CN\"），重启 Codex 即可生效！"
+	reason := "已将 Codex 菜单与设置界面切换为简体中文（zh-CN），重启 Codex 后即可看到全中文界面。"
+	if !enabled {
+		msg = "已关闭自动简体中文覆盖并移除 localeOverride，Codex 将按系统默认或你在 Codex 内的手动语言设置显示。"
+		reason = "已恢复 Codex 默认语言设置，重启 Codex 后生效。"
+	}
+	return &ActionResult{
+		Success:          true,
+		Message:          msg,
+		NeedRestartCodex: codexSt.Installed,
+		RestartReason:    reason,
+		Dashboard:        a.GetDashboard(),
+	}, nil
 }
 
 func (a *App) AutoBindGroupKey(roleStr, groupName string) (*ActionResult, error) {
@@ -1597,6 +1938,9 @@ func (a *App) OpenExternalURL(rawURL string) error {
 			}
 		}
 	}
+	if a.isAllowedTopUpHost(host) {
+		allowed = true
+	}
 	if !allowed {
 		return errors.New("出于安全限制，仅允许打开当前站点相关网址")
 	}
@@ -1865,6 +2209,11 @@ func (a *App) DownloadCodexVersion(rawURL, filename string) (*ActionResult, erro
 		}
 	}
 
+	// 顺手预先写入简体中文语言配置，确保用户装完首次打开 Codex 直接就是中文菜单
+	if cfg, cerr := config.Load(); cerr == nil && cfg.ShouldForceChineseUI() {
+		_ = lockpolicy.EnsureCodexChineseUI(true)
+	}
+
 	emitProgress(installer.DownloadProgress{
 		Status:   "launching",
 		Percent:  100,
@@ -1906,6 +2255,9 @@ func (a *App) InstallCodexViaOfficialSource() (*ActionResult, error) {
 	msg, err := installer.InstallOrUpdateViaWinget(a.bgCtx())
 	if err != nil {
 		return nil, err
+	}
+	if cfg, cerr := config.Load(); cerr == nil && cfg.ShouldForceChineseUI() {
+		_ = lockpolicy.EnsureCodexChineseUI(true)
 	}
 	return &ActionResult{
 		Success:   true,
@@ -1976,11 +2328,22 @@ func (a *App) SyncChatModelsNow() (*ActionResult, error) {
 
 	_, _ = lockpolicy.ApplyUserConfig(cfg, res.DefaultModel)
 
+	syncMsg := fmt.Sprintf("已同步最新模型：共 %d 个对话模型（默认：%s），点击「重启 Codex」即可看到最新模型。", len(res.ModelSlugs), res.DefaultModel)
+	restartMsg := fmt.Sprintf("已按当前分组密钥同步了最新 %d 个对话模型（默认：%s），重启 Codex 即可立即看到并选用最新模型。", len(res.ModelSlugs), res.DefaultModel)
+	if res.ReusedCache {
+		waitHint := ""
+		if res.RateLimitWaitSec > 0 {
+			waitHint = fmt.Sprintf("（距离下次可联网刷新还需约 %d 秒）", res.RateLimitWaitSec)
+		}
+		syncMsg = fmt.Sprintf("刚刚已同步过最新模型，站点防刷规则限制 /v1/models 每 5 分钟仅查询 1 次%s；已自动复用当前最新的 %d 个模型写入生效，无需重复同步。", waitHint, len(res.ModelSlugs))
+		restartMsg = fmt.Sprintf("当前最新的 %d 个模型（默认：%s）已写入生效，重启 Codex 即可正常使用。", len(res.ModelSlugs), res.DefaultModel)
+	}
+
 	return &ActionResult{
 		Success:          true,
-		Message:          fmt.Sprintf("已同步最新模型：共 %d 个对话模型（默认：%s），点击「重启 Codex」即可看到最新模型。", len(res.ModelSlugs), res.DefaultModel),
+		Message:          syncMsg,
 		NeedRestartCodex: true,
-		RestartReason:    fmt.Sprintf("已按当前分组密钥同步了最新 %d 个对话模型（默认：%s），重启 Codex 即可立即看到并选用最新模型。", len(res.ModelSlugs), res.DefaultModel),
+		RestartReason:    restartMsg,
 		Dashboard:        a.GetDashboard(),
 	}, nil
 }
@@ -2027,15 +2390,19 @@ func (a *App) ApplyLockAndActivate(offlinePkgPath string) (*ActionResult, error)
 	cfg.LastCatalogModelCnt = len(catRes.ModelSlugs)
 	_ = config.Save(cfg)
 
-	msg := fmt.Sprintf("配置已全部生效！已同步 %d 个最新对话模型，并已自动将生图/生视频技能包与插件装进 Codex 技能目录，现在点击「启动 / 重启 Codex」即可使用。", len(catRes.ModelSlugs))
+	chineseHint := ""
+	if cfg.ShouldForceChineseUI() {
+		chineseHint = "、已自动将 Codex 界面设为简体中文"
+	}
+	msg := fmt.Sprintf("配置已全部生效！已同步 %d 个最新对话模型%s，并已自动将生图/生视频技能包与插件装进 Codex 技能目录，现在点击「启动 / 重启 Codex」即可使用。", len(catRes.ModelSlugs), chineseHint)
 	if a.isAdminPrivileged() {
-		msg = fmt.Sprintf("【管理员】系统级防切走锁定已写入（%s）！已同步 %d 个对话模型并注册多媒体 MCP 插件。", cfg.APIV1URL(), len(catRes.ModelSlugs))
+		msg = fmt.Sprintf("【管理员】系统级防切走锁定已写入（%s）！已同步 %d 个对话模型%s并注册多媒体 MCP 插件。", cfg.APIV1URL(), len(catRes.ModelSlugs), chineseHint)
 	}
 	return &ActionResult{
 		Success:          true,
 		Message:          msg,
 		NeedRestartCodex: true,
-		RestartReason:    fmt.Sprintf("所有配置已写入生效！已同步当前分组的 %d 个对话模型（默认：%s），并已安装好内置生图/生视频技能包。", len(catRes.ModelSlugs), catRes.DefaultModel),
+		RestartReason:    fmt.Sprintf("所有配置已写入生效！已同步当前分组的 %d 个对话模型（默认：%s）%s，并已安装好内置生图/生视频技能包。", len(catRes.ModelSlugs), catRes.DefaultModel, chineseHint),
 		Dashboard:        a.GetDashboard(),
 	}, nil
 }
@@ -2069,6 +2436,9 @@ func (a *App) UnlockSystemPolicy() (*ActionResult, error) {
 
 func (a *App) LaunchCodex() (*ActionResult, error) {
 	cfg, _ := config.Load()
+	if cfg.ShouldForceChineseUI() {
+		_ = lockpolicy.EnsureCodexChineseUI(true)
+	}
 	lockSt := lockpolicy.InspectStatus()
 	syncNote := ""
 	if cfg.AutoSyncModels && lockSt.SystemLocked && lockSt.CatalogWritable {

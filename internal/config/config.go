@@ -393,6 +393,7 @@ type AppConfig struct {
 	AutoStartInitialized bool          `json:"auto_start_initialized,omitempty"` // 首次启动时自动默认开启开机自启
 	AutoStartEnabled     *bool         `json:"auto_start_enabled,omitempty"`
 	AutoCheckUpdate      *bool         `json:"auto_check_update,omitempty"`      // 默认 true：启动时自动检查软件新版本并弹窗提醒
+	ForceChineseUI       *bool         `json:"force_chinese_ui,omitempty"`       // 默认 true：安装/应用配置时自动把 Codex 界面设为简体中文（zh-CN）
 	SkippedUpdateVersion string        `json:"skipped_update_version,omitempty"` // 用户选择“跳过此版本”时记住版本号
 	GuideDismissed       bool          `json:"guide_dismissed"`
 	TourCompleted        bool          `json:"tour_completed"`
@@ -593,6 +594,7 @@ func Default() *AppConfig {
 		DefaultReasoning:   "medium",
 		AutoSyncModels:     true,
 		MinimizeOnClose:    &trueVal,
+		ForceChineseUI:     &trueVal,
 		Media: MediaSettings{
 			ImageMode:           MediaModeAsk,
 			DefaultImageSize:    "1:1",
@@ -681,9 +683,21 @@ func (c *AppConfig) Normalize() {
 		t := true
 		c.MinimizeOnClose = &t
 	}
+	if c.ForceChineseUI == nil {
+		t := true
+		c.ForceChineseUI = &t
+	}
 	if strings.TrimSpace(c.Media.OutputDir) == "" {
 		c.Media.OutputDir = DefaultOutputDir()
 	}
+}
+
+// ShouldForceChineseUI 返回是否自动将 Codex 客户端界面切换为简体中文（默认 true）。
+func (c *AppConfig) ShouldForceChineseUI() bool {
+	if c == nil || c.ForceChineseUI == nil {
+		return true
+	}
+	return *c.ForceChineseUI
 }
 
 func Save(cfg *AppConfig) error {

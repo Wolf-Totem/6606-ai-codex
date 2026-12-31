@@ -17,7 +17,68 @@ export interface SiteView {
   docs_url: string;
   turnstile_check: boolean;
   browser_auth_ready: boolean;
+  register_enabled: boolean;
+  password_register_enabled: boolean;
+  email_verification: boolean;
+  invitation_code_required: boolean;
+  currency_symbol: string;
+  quota_display_type: string;
   routes: APIRouteOption[];
+}
+
+export interface AccountBalance {
+  logged_in: boolean;
+  user_id: number;
+  username: string;
+  display_name: string;
+  email: string;
+  group: string;
+  quota: number;
+  used_quota: number;
+  request_count: number;
+  balance_text: string;
+  used_text: string;
+  currency_symbol: string;
+  quota_display_type: string;
+  recharge_disabled: boolean;
+  updated_at: string;
+}
+
+export interface TopUpLinkItem {
+  name: string;
+  url: string;
+  description?: string;
+}
+
+export interface TopUpInfo {
+  enable_huifu_topup: boolean;
+  huifu_min_topup: number;
+  enable_redemption: boolean;
+  enable_online_topup: boolean;
+  min_topup: number;
+  amount_options: number[];
+  discount?: Record<string, number>;
+  topup_link?: string;
+  topup_links?: TopUpLinkItem[];
+  topup_notice_enabled?: boolean;
+  topup_notice_text?: string;
+  pay_methods?: Array<Record<string, string>>;
+}
+
+export interface HuifuOrder {
+  trade_no: string;
+  req_date: string;
+  pay_amount: string;
+  qr_code: string;
+  qr_data_url: string;
+}
+
+export interface HuifuQueryResult {
+  trade_no: string;
+  status: string;
+  paid: boolean;
+  message: string;
+  dashboard: DashboardState;
 }
 
 export interface CodexUpdateCheck {
@@ -72,6 +133,7 @@ export interface AppConfig {
   auto_sync_models: boolean;
   minimize_on_close?: boolean;
   auto_check_update?: boolean;
+  force_chinese_ui?: boolean;
   skipped_update_version?: string;
   guide_dismissed: boolean;
   tour_completed: boolean;
@@ -157,6 +219,7 @@ export interface LockStatus {
   user_config_tampered: boolean;
   user_config_provider: string;
   foreign_system_lock: boolean;
+  chinese_ui_enabled?: boolean;
   requirements_path: string;
   catalog_path: string;
 }
@@ -230,6 +293,7 @@ export interface DashboardState {
   site: SiteView;
   config: AppConfig;
   cloud_defaults?: CloudClientDefaults;
+  balance?: AccountBalance;
   codex: CodexStatus;
   lock: LockStatus;
   setup_ready: boolean;
@@ -316,6 +380,22 @@ declare global {
           SetRememberLogin(enabled: boolean): Promise<ActionResult>;
           Logout6606(): Promise<ActionResult>;
           FetchGroups6606(): Promise<GroupItem[]>;
+          RefreshAccountBalance(): Promise<ActionResult>;
+          SendRegisterEmailCode(email: string): Promise<ActionResult>;
+          RegisterAccount(
+            username: string,
+            password: string,
+            email: string,
+            verificationCode: string,
+            affCode: string
+          ): Promise<AutoProvisionResult>;
+          GetTopUpInfo(): Promise<TopUpInfo>;
+          PreviewHuifuAmount(amount: number): Promise<string>;
+          CreateHuifuAlipayOrder(amount: number): Promise<HuifuOrder>;
+          QueryHuifuOrder(tradeNo: string): Promise<HuifuQueryResult>;
+          CloseHuifuOrder(tradeNo: string): Promise<void>;
+          RedeemTopUpCode(code: string): Promise<ActionResult>;
+          SetForceChineseUI(enabled: boolean): Promise<ActionResult>;
           AutoProvisionMissingKeys(): Promise<AutoProvisionResult>;
           AutoBindGroupKey(role: string, groupName: string): Promise<ActionResult>;
           SaveManualKey(role: string, rawKey: string, groupLabel: string): Promise<ActionResult>;
@@ -390,6 +470,22 @@ export const api = {
   setRememberLogin: (enabled: boolean) => backend().SetRememberLogin(enabled),
   logout6606: () => backend().Logout6606(),
   fetchGroups6606: () => backend().FetchGroups6606(),
+  refreshAccountBalance: () => backend().RefreshAccountBalance(),
+  sendRegisterEmailCode: (email: string) => backend().SendRegisterEmailCode(email),
+  registerAccount: (
+    username: string,
+    password: string,
+    email: string,
+    verificationCode: string,
+    affCode: string
+  ) => backend().RegisterAccount(username, password, email, verificationCode, affCode),
+  getTopUpInfo: () => backend().GetTopUpInfo(),
+  previewHuifuAmount: (amount: number) => backend().PreviewHuifuAmount(amount),
+  createHuifuAlipayOrder: (amount: number) => backend().CreateHuifuAlipayOrder(amount),
+  queryHuifuOrder: (tradeNo: string) => backend().QueryHuifuOrder(tradeNo),
+  closeHuifuOrder: (tradeNo: string) => backend().CloseHuifuOrder(tradeNo),
+  redeemTopUpCode: (code: string) => backend().RedeemTopUpCode(code),
+  setForceChineseUI: (enabled: boolean) => backend().SetForceChineseUI(enabled),
   autoProvisionMissingKeys: () => backend().AutoProvisionMissingKeys(),
   autoBindGroupKey: (role: string, groupName: string) => backend().AutoBindGroupKey(role, groupName),
   saveManualKey: (role: string, rawKey: string, label: string) => backend().SaveManualKey(role, rawKey, label),

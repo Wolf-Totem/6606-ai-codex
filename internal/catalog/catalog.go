@@ -19,11 +19,13 @@ import (
 )
 
 type SyncResult struct {
-	CatalogBytes []byte   `json:"-"`
-	ModelSlugs   []string `json:"model_slugs"`
-	DefaultModel string   `json:"default_model"`
-	Source       string   `json:"source"`
-	TemplateInfo string   `json:"template_info"`
+	CatalogBytes     []byte   `json:"-"`
+	ModelSlugs       []string `json:"model_slugs"`
+	DefaultModel     string   `json:"default_model"`
+	Source           string   `json:"source"`
+	TemplateInfo     string   `json:"template_info"`
+	ReusedCache      bool     `json:"reused_cache,omitempty"`
+	RateLimitWaitSec int      `json:"rate_limit_wait_sec,omitempty"`
 }
 
 // BuildCatalog 按对话分组密钥实时拉取可用模型，并自动套用官方最新 Codex 模型能力模板生成完整 models.json。
@@ -36,10 +38,17 @@ func BuildCatalog(ctx context.Context, cfg *config.AppConfig, chatKey string, co
 		}
 	}
 
-	// 2. 用对话分组密钥实时拉取 6606 该分组下所有可用模型
-	allModels, err := api6606.ListModels(ctx, cfg.APIBaseURL(), chatKey)
+	// 2. 用对话分组密钥实时拉取该分组下所有可用模型（内置 5 分钟防重缓存；跨重启仍处于防刷冷却时无缝复用已落盘模型）
+	allModels, fromCache, waitSec, err := api6606.ListModelsWithCacheInfo(ctx, cfg.APIBaseURL(), chatKey)
 	if err != nil {
-		return nil, err
+		var rlErr *api6606.RateLimitError
+		if errors.As(err, &rlErr) && cfg != nil && len(cfg.Chat.Models) > 0 {
+			allModels = append([]string(nil), cfg.Chat.Models...)
+			fromCache = true
+			waitSec = rlErr.RetryAfterSec
+		} else {
+			return nil, err
+		}
 	}
 
 	// 3. 获取 6606 公开生图/视频模型集合，自动从对话下拉框里剔除纯媒体模型
@@ -120,12 +129,19 @@ func BuildCatalog(ctx context.Context, cfg *config.AppConfig, chatKey string, co
 		}
 	}
 
+	sourceDesc := "分组密钥实时拉取 + 官方模板自动合成"
+	if fromCache {
+		sourceDesc = "复用本地最新缓存模型 + 官方模板自动合成"
+	}
+
 	return &SyncResult{
-		CatalogBytes: rawBytes,
-		ModelSlugs:   ordered,
-		DefaultModel: defaultModel,
-		Source:       "分组密钥实时拉取 + 官方模板自动合成",
-		TemplateInfo: templateInfo,
+		CatalogBytes:     rawBytes,
+		ModelSlugs:       ordered,
+		DefaultModel:     defaultModel,
+		Source:           sourceDesc,
+		TemplateInfo:     templateInfo,
+		ReusedCache:      fromCache,
+		RateLimitWaitSec: waitSec,
 	}, nil
 }
 
