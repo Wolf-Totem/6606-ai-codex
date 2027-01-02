@@ -225,7 +225,7 @@ export default function App() {
     video: "",
   });
   const [manualLabel, setManualLabel] = useState<Record<RoleKey, string>>({
-    chat: "0.4X 对话分组",
+    chat: "gpt分组",
     image: "生图分组",
     video: "视频分组",
   });
@@ -1266,7 +1266,7 @@ export default function App() {
                       <option key={g.name} value={g.name}>
                         {g.name}
                         {g.ratio_text ? `（倍率 ${g.ratio_text}）` : ""}
-                        {isCloudDef ? " ☁ 云端推荐" : g.recommended_chat && role === "chat" ? " ★ 推荐 0.4X" : ""}
+                        {isCloudDef ? " ☁ 云端推荐" : g.recommended_chat && role === "chat" ? " ★ 推荐分组" : ""}
                         {g.desc ? ` - ${g.desc.slice(0, 28)}` : ""}
                       </option>
                     );
@@ -2229,7 +2229,7 @@ export default function App() {
                 <ol className="step-detail-list">
                   <li>如果还没有 {brand} 账号，先点左侧菜单底部的 <strong>「官网」</strong> 注册并充值余额。</li>
                   <li>进入左侧 <strong>「账号与分组密钥」</strong>，登录你的 {brand} 账号。</li>
-                  <li>在第一张卡片选中推荐的 <strong>0.4X 分组</strong>，点 <strong>「一键获取/创建并保存」</strong>（或切到「手动粘贴密钥」填入 <span className="mono">sk-...</span>）。</li>
+                  <li>在第一张卡片选中推荐的 <strong>gpt分组</strong>，点 <strong>「一键获取/创建并保存」</strong>（或切到「手动粘贴密钥」填入 <span className="mono">sk-...</span>）。</li>
                 </ol>
                 <button className="btn btn-sm btn-primary" onClick={() => setTab("keys")}>
                   马上去配置对话密钥 <ArrowRight size={14} />
@@ -2772,7 +2772,7 @@ export default function App() {
             {renderRoleCard(
               "chat",
               "对话与写代码密钥（主密钥）",
-              "用于 Codex 本体写代码和对话。登录账号后会自动推荐倍率 0.4（0.4X）的分组，也支持手动粘贴密钥。",
+              "用于 Codex 本体写代码和对话。登录账号后会自动推荐「gpt分组」等高性价比对话分组，也支持手动粘贴密钥。",
               <MessageSquareCode size={17} color="#2563eb" />,
               "必填",
               "tour-chat-key"

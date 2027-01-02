@@ -51,7 +51,7 @@ func defaultAnnouncement(edition config.Edition) Announcement {
 		Enabled:  true,
 		Level:    "promo",
 		Badge:    "6606 官方公告",
-		Text:     "欢迎使用 6606.ai Codex 管家！已全面支持 R2 国内极速直连下载、自动检查更新提醒、一键彻底卸载多版本冲突，以及对话框原生画图/做视频技能包，推荐绑定 0.4X 对话分组享超值倍率！",
+		Text:     "欢迎使用 6606.ai Codex 管家！已全面支持 R2 国内极速直连下载、自动检查更新提醒、一键彻底卸载多版本冲突，以及对话框原生画图/做视频技能包，推荐绑定「gpt分组」享超值高缓不降智倍率！",
 		LinkURL:  config.SiteURL,
 		LinkText: "前往 6606.ai",
 		Closable: true,

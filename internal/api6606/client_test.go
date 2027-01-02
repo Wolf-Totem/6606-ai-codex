@@ -109,6 +109,16 @@ func TestPickBestGroupForRoleAvoidsSpecialtyAndPrefersCloud(t *testing.T) {
 	if g, _ := PickBestGroupForRole(chatOnly, "video", nil); g != "" {
 		t.Fatalf("expected empty video group when none exists, got %q", g)
 	}
+
+	// 4. Unified gpt分组 (e.g. 0.15X / 0.4X) beats default and specialty groups even without cloud defaults
+	unifiedGroups := []GroupItem{
+		{Name: "default", Desc: "默认分组", RatioText: "1X", RatioNum: 1, HasNumericRatio: true},
+		{Name: "自研文本模型", Desc: "自研", RatioText: "0.4X", RatioNum: 0.4, HasNumericRatio: true},
+		{Name: "gpt分组", Desc: "93-97%高缓原生不降智", RatioText: "0.15X", RatioNum: 0.15, HasNumericRatio: true, RecommendedChat: true},
+	}
+	if g, fromCloud := PickBestGroupForRole(unifiedGroups, "chat", nil); fromCloud || g != "gpt分组" {
+		t.Fatalf("expected unified gpt分组 to win chat fallback, got %q (fromCloud=%v)", g, fromCloud)
+	}
 }
 
 func TestIsSpecialtyTextGroup(t *testing.T) {

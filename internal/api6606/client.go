@@ -741,7 +741,7 @@ func PickBestGroupForRole(groups []GroupItem, role string, defaults *ClientDefau
 			if g.RecommendedChat {
 				score += 60
 			}
-			if g.HasNumericRatio && g.RatioNum >= 0.35 && g.RatioNum <= 0.60 {
+			if g.HasNumericRatio && g.RatioNum > 0 && g.RatioNum <= 0.60 {
 				score += 20
 			}
 			for _, kw := range codingKws {
@@ -794,7 +794,7 @@ func (c *Client) FindLatestActiveToken(ctx context.Context, tokenName string) (*
 	return best, fullKey, nil
 }
 
-// GetUserGroups 获取当前登录账号的所有可用分组，并自动标注推荐的 0.4X 对话分组。
+// GetUserGroups 获取当前登录账号的所有可用分组，并自动标注推荐的 GPT/Codex 对话分组。
 func (c *Client) GetUserGroups(ctx context.Context) ([]GroupItem, error) {
 	if c.User == nil || c.User.ID <= 0 {
 		return nil, errors.New("请先登录 6606 账号")
@@ -858,7 +858,9 @@ func (c *Client) GetUserGroups(ctx context.Context) ([]GroupItem, error) {
 		lowerDesc := strings.ToLower(item.Desc)
 		if item.BillingCurrency != "media" &&
 			!IsSpecialtyTextGroup(name, item.Desc) &&
-			((item.HasNumericRatio && item.RatioNum >= 0.39 && item.RatioNum <= 0.41) ||
+			(strings.Contains(lowerName, "gpt") ||
+				strings.Contains(lowerName, "codex") ||
+				(item.HasNumericRatio && item.RatioNum >= 0.39 && item.RatioNum <= 0.41) ||
 				strings.Contains(lowerName, "0.4") ||
 				strings.Contains(lowerDesc, "0.4x")) {
 			item.RecommendedChat = true
